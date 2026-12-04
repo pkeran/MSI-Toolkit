@@ -30,19 +30,58 @@ pub const SAMPLE_ROWS: usize = 40;
 pub const MAX_PATH_POINTS: usize = 180;
 /// Y axis used for the temperature trend, in °C.
 pub const TREND_MAX_C: f32 = 100.0;
+/// UI-only exponential smoothing factor at 1 Hz (τ ≈ 3 s). Raw values stay untouched.
+const TEMP_EMA_ALPHA: f32 = 0.30;
+/// Reset the display smoother if sampling paused for longer than 5 seconds.
+const TEMP_EMA_RESET_GAP_MS: u64 = 5_000;
+
+#[derive(Debug, Default)]
+struct TempSmoother {
+    value: Option<f32>,
+}
+
+impl TempSmoother {
+    fn reset(&mut self) {
+        self.value = None;
+    }
+
+    fn update(&mut self, raw: Option<i16>) -> Option<i16> {
+        let Some(raw) = raw else {
+            self.value = None;
+            return None;
+        };
+        let next = match self.value {
+            Some(prev) => prev + TEMP_EMA_ALPHA * (f32::from(raw) - prev),
+            None => f32::from(raw),
+        };
+        self.value = Some(next);
+        Some(next.round() as i16)
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct History {
     pub cpu: VecDeque<Option<i16>>,
     pub gpu: VecDeque<Option<i16>>,
+    cpu_smoother: TempSmoother,
+    gpu_smoother: TempSmoother,
     pub samples: VecDeque<SampleRow>,
     pub last_unix_ms: u64,
 }
 
 impl History {
-    pub fn push(&mut self, sample: &TelemetrySample) {
-        push_bounded(&mut self.cpu, sample.cpu_temperature_c);
-        push_bounded(&mut self.gpu, sample.gpu_temperature_c);
+    /// Records raw telemetry in `samples` and returns smoothed `(cpu, gpu)` for display & trend.
+    pub fn push(&mut self, sample: &TelemetrySample) -> (Option<i16>, Option<i16>) {
+        if self.last_unix_ms > 0
+            && sample.sampled_at_unix_ms.saturating_sub(self.last_unix_ms) > TEMP_EMA_RESET_GAP_MS
+        {
+            self.cpu_smoother.reset();
+            self.gpu_smoother.reset();
+        }
+        let cpu_smooth = self.cpu_smoother.update(sample.cpu_temperature_c);
+        let gpu_smooth = self.gpu_smoother.update(sample.gpu_temperature_c);
+        push_bounded(&mut self.cpu, cpu_smooth);
+        push_bounded(&mut self.gpu, gpu_smooth);
         self.last_unix_ms = sample.sampled_at_unix_ms;
         let row = SampleRow {
             time: format_sample_time(sample.sampled_at_unix_ms).into(),
@@ -59,12 +98,15 @@ impl History {
             self.samples.pop_back();
         }
         self.samples.push_front(row);
+        (cpu_smooth, gpu_smooth)
     }
 
     #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.cpu.clear();
         self.gpu.clear();
+        self.cpu_smoother.reset();
+        self.gpu_smoother.reset();
         self.samples.clear();
     }
 }
@@ -608,9 +650,16 @@ pub fn apply_history(state: &AppState<'_>, history: &History) {
     }).collect::<Vec<_>>())));
 }
 
-pub fn apply_telemetry(state: &AppState<'_>, sample: &TelemetrySample, age_ms: u64) {
-    state.set_cpu_temp(sample.cpu_temperature_c.map_or(-1, i32::from));
-    state.set_gpu_temp(sample.gpu_temperature_c.map_or(-1, i32::from));
+pub fn apply_telemetry(
+    state: &AppState<'_>,
+    sample: &TelemetrySample,
+    smoothed: (Option<i16>, Option<i16>),
+    age_ms: u64,
+) {
+    state.set_cpu_temp(smoothed.0.map_or(-1, i32::from));
+    state.set_gpu_temp(smoothed.1.map_or(-1, i32::from));
+    state.set_cpu_temp_raw(sample.cpu_temperature_c.map_or(-1, i32::from));
+    state.set_gpu_temp_raw(sample.gpu_temperature_c.map_or(-1, i32::from));
     state.set_cpu_rpm(sample.cpu_fan_rpm.map_or(-1, i32::from));
     state.set_gpu_rpm(sample.gpu_fan_rpm.map_or(-1, i32::from));
     state.set_cpu_duty(sample.cpu_reported_duty_percent.map_or(-1, i32::from));
@@ -815,5 +864,27 @@ mod tests {
         snapshot.hardware.performance_mode = Some(PerformanceMode::Balanced);
         snapshot.hardware.cooler_boost = Some(true);
         assert!(!can_submit(&snapshot, &change));
+    }
+
+    #[test]
+    fn temperature_smoothing_dampens_spikes_while_preserving_raw_samples() {
+        let mut history = History::default();
+        let at = |ms, cpu, gpu| TelemetrySample {
+            sampled_at_unix_ms: ms,
+            cpu_temperature_c: cpu,
+            gpu_temperature_c: gpu,
+            ..TelemetrySample::default()
+        };
+        assert_eq!(history.push(&at(1_000, Some(60), Some(50))), (Some(60), Some(50)));
+        // A 1-second +25 °C spike should be smoothed instead of jumping straight to 85 °C,
+        // while the sample log keeps the exact raw reading.
+        let (cpu_s, gpu_s) = history.push(&at(2_000, Some(85), Some(50)));
+        assert_eq!((cpu_s, gpu_s), (Some(68), Some(50)));
+        assert_eq!(history.samples[0].cpu.as_str(), "85 °C");
+        // Missing sample resets EMA cleanly without interpolating.
+        assert_eq!(history.push(&at(3_000, None, Some(51))), (None, Some(50)));
+        assert_eq!(history.push(&at(4_000, Some(72), Some(52))), (Some(72), Some(51)));
+        // A >5 s sampling gap resets EMA so stale history does not drag the live readout.
+        assert_eq!(history.push(&at(12_000, Some(55), Some(45))), (Some(55), Some(45)));
     }
 }

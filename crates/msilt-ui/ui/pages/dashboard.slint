@@ -320,7 +320,8 @@ export component DashboardPage inherits Rectangle {
                     headline: Fmt.celsius(AppState.cpu-temp);
                     ratio: AppState.cpu-util >= 0 ? (AppState.cpu-util / 100.0) : -1.0;
                     bar-color: Theme.accent;
-                    detail: "风扇 " + Fmt.rpm(AppState.cpu-rpm) + " · 占空比 " + Fmt.pct(AppState.cpu-duty);
+                    detail: (AppState.cpu-temp-raw >= 0 ? ("瞬时 " + Fmt.celsius(AppState.cpu-temp-raw) + " · ") : "")
+                        + "风扇 " + Fmt.rpm(AppState.cpu-rpm) + " · " + Fmt.pct(AppState.cpu-duty);
                 }
 
                 SensorCard {
@@ -357,7 +358,8 @@ export component DashboardPage inherits Rectangle {
                     headline: Fmt.celsius(AppState.cpu-temp);
                     ratio: AppState.cpu-util >= 0 ? (AppState.cpu-util / 100.0) : -1.0;
                     bar-color: Theme.accent;
-                    detail: "风扇 " + Fmt.rpm(AppState.cpu-rpm) + " · 占空比 " + Fmt.pct(AppState.cpu-duty);
+                    detail: (AppState.cpu-temp-raw >= 0 ? ("瞬时 " + Fmt.celsius(AppState.cpu-temp-raw) + " · ") : "")
+                        + "风扇 " + Fmt.rpm(AppState.cpu-rpm) + " · " + Fmt.pct(AppState.cpu-duty);
                 }
 
                 SensorCard {
@@ -426,12 +428,26 @@ export component DashboardPage inherits Rectangle {
                     HorizontalLayout {
                         spacing: 5px;
                         VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Theme.accent; } }
-                        Text { text: "CPU " + Fmt.celsius(AppState.cpu-temp); font-size: Theme.font-caption; font-family: Theme.font-mono; color: Theme.text-2; vertical-alignment: center; }
+                        Text {
+                            text: "CPU " + Fmt.celsius(AppState.cpu-temp)
+                                + (AppState.cpu-temp-raw >= 0 ? (" (瞬时 " + AppState.cpu-temp-raw + "°)") : "");
+                            font-size: Theme.font-caption;
+                            font-family: Theme.font-mono;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
                     }
                     HorizontalLayout {
                         spacing: 5px;
                         VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: Theme.warn; } }
-                        Text { text: "GPU " + Fmt.celsius(AppState.gpu-temp); font-size: Theme.font-caption; font-family: Theme.font-mono; color: Theme.text-2; vertical-alignment: center; }
+                        Text {
+                            text: "GPU " + Fmt.celsius(AppState.gpu-temp)
+                                + (AppState.gpu-temp-raw >= 0 ? (" (瞬时 " + AppState.gpu-temp-raw + "°)") : "");
+                            font-size: Theme.font-caption;
+                            font-family: Theme.font-mono;
+                            color: Theme.text-2;
+                            vertical-alignment: center;
+                        }
                     }
                     Text {
                         text: AppState.series-len > 0 ? ("" + AppState.series-len + " 条记录") : "等待采样";

@@ -449,11 +449,11 @@ impl App {
     }
 
     fn apply_telemetry(&mut self, sample: &TelemetrySample) {
-        self.history.push(sample);
+        let smoothed = self.history.push(sample);
         let age = unix_now_ms().saturating_sub(sample.sampled_at_unix_ms);
         if let Some(ui) = self.ui.upgrade() {
             let state = ui.global::<AppState>();
-            view::apply_telemetry(&state, sample, age);
+            view::apply_telemetry(&state, sample, smoothed, age);
             match state.get_page() {
                 0 => view::apply_history_paths(&state, &self.history),
                 6 => view::apply_history(&state, &self.history),

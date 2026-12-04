@@ -199,6 +199,7 @@ export component FanCurveEditor inherits Rectangle {
     in property <[CurvePoint]> points: [];
     in property <int> max-duty: 100;
     in property <int> live-temp: -1;
+    in property <int> live-temp-raw: -1;
     in property <int> live-rpm: -1;
     in property <int> live-duty: -1;
     in property <bool> readonly: false;
@@ -443,7 +444,9 @@ export component FanCurveEditor inherits Rectangle {
             Text {
                 text: root.live-temp < 0
                     ? "无读数"
-                    : ("" + root.live-temp + "°C · " + Fmt.rpm(root.live-rpm));
+                    : ("" + root.live-temp + "°C"
+                        + (root.live-temp-raw >= 0 ? (" (瞬时 " + root.live-temp-raw + "°)") : "")
+                        + " · " + Fmt.rpm(root.live-rpm));
                 font-size: 13px;
                 font-family: Theme.font-mono;
                 font-weight: 500;

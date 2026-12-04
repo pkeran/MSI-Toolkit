@@ -79,6 +79,7 @@ component CpuCurveCard inherits Rectangle {
         points: AppState.cpu-curve;
         max-duty: AppState.cpu-curve-max;
         live-temp: AppState.cpu-temp;
+        live-temp-raw: AppState.cpu-temp-raw;
         live-rpm: AppState.cpu-rpm;
         live-duty: AppState.cpu-duty;
         readonly: !AppState.cpu-curve-editable;
@@ -102,6 +103,7 @@ component GpuCurveCard inherits Rectangle {
         points: AppState.gpu-curve;
         max-duty: AppState.gpu-curve-max;
         live-temp: AppState.gpu-temp;
+        live-temp-raw: AppState.gpu-temp-raw;
         live-rpm: AppState.gpu-rpm;
         live-duty: AppState.gpu-duty;
         readonly: !AppState.gpu-curve-editable;

@@ -104,13 +104,27 @@ export component MonitorPage inherits Rectangle {
                                     horizontal-stretch: 0;
                                     spacing: 6px;
                                     VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; } }
-                                    Text { text: "CPU " + Fmt.celsius(AppState.cpu-temp); font-size: Theme.font-caption; font-family: Theme.font-mono; color: Theme.text-2; vertical-alignment: center; }
+                                    Text {
+                                        text: "CPU " + Fmt.celsius(AppState.cpu-temp)
+                                            + (AppState.cpu-temp-raw >= 0 ? (" (瞬时 " + AppState.cpu-temp-raw + "°)") : "");
+                                        font-size: Theme.font-caption;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.text-2;
+                                        vertical-alignment: center;
+                                    }
                                 }
                                 HorizontalLayout {
                                     horizontal-stretch: 0;
                                     spacing: 6px;
                                     VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.warn; } }
-                                    Text { text: "GPU " + Fmt.celsius(AppState.gpu-temp); font-size: Theme.font-caption; font-family: Theme.font-mono; color: Theme.text-2; vertical-alignment: center; }
+                                    Text {
+                                        text: "GPU " + Fmt.celsius(AppState.gpu-temp)
+                                            + (AppState.gpu-temp-raw >= 0 ? (" (瞬时 " + AppState.gpu-temp-raw + "°)") : "");
+                                        font-size: Theme.font-caption;
+                                        font-family: Theme.font-mono;
+                                        color: Theme.text-2;
+                                        vertical-alignment: center;
+                                    }
                                 }
                                 Rectangle { horizontal-stretch: 1; background: transparent; }
                                 Text {
