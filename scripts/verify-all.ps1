@@ -137,6 +137,12 @@ try {
     Write-Host "Daemon idle budget passed. Benchmark JSON: $(Join-Path $target 'integration-benchmark.json')"
     if ($failures.Count -gt 0) { throw ($failures -join '; ') }
     Write-Host 'All checks passed.'
+    if (-not $env:CI -and (Test-Path -LiteralPath $target)) {
+        $targetBytes = (Get-ChildItem -LiteralPath $target -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+        if ($targetBytes -ge 4GB) {
+            Write-Warning ("target\ is currently {0:N2} GiB. Run .\scripts\clean-workspace.ps1 to recycle oversized build caches." -f ($targetBytes / 1GB))
+        }
+    }
 } finally {
     Pop-Location
 }

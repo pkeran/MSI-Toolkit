@@ -3,6 +3,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod automation_rules;
+mod assoc_guard;
 mod backends;
 mod config_store;
 mod coordinator;

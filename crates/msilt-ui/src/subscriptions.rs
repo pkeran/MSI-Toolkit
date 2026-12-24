@@ -10,7 +10,7 @@ pub fn for_page(page: i32, paused: bool, gpu_telemetry: bool) -> Subscriptions {
         telemetry,
         osd: page == 6,
         gpu_telemetry: telemetry && gpu_telemetry,
-        battery: page == 3,
+        battery: matches!(page, 0 | 3),
     }
 }
 
@@ -43,7 +43,7 @@ mod tests {
 
     #[test]
     fn every_page_has_exact_topics() {
-        for page in 0..8 {
+        for page in 0..9 {
             for paused in [false, true] {
                 for gpu in [false, true] {
                     let topics = for_page(page, paused, gpu);
@@ -52,7 +52,7 @@ mod tests {
                     assert_eq!(topics.telemetry, expected_telemetry);
                     assert_eq!(topics.osd, page == 6);
                     assert_eq!(topics.gpu_telemetry, expected_telemetry && gpu);
-                    assert_eq!(topics.battery, page == 3);
+                    assert_eq!(topics.battery, page == 0 || page == 3);
                 }
             }
         }
@@ -67,10 +67,12 @@ mod tests {
         let active = for_page(0, false, false);
         assert_eq!(plan.next(active), Some(active));
         assert!(plan.acknowledge(active));
-        assert_eq!(plan.next(for_page(1, false, false)), None);
+        let performance = for_page(1, false, false);
+        assert_eq!(plan.next(performance), Some(performance));
+        assert!(plan.acknowledge(performance));
         assert_eq!(plan.next(for_page(2, false, false)), Some(STATE_ONLY));
         assert!(plan.acknowledge(STATE_ONLY));
-        for page in [2, 4, 5, 7, 7] { assert_eq!(plan.next(for_page(page, false, false)), None); }
+        for page in [2, 4, 5, 7, 8] { assert_eq!(plan.next(for_page(page, false, false)), None); }
         let battery = for_page(3, false, false);
         assert!(battery.battery && !battery.telemetry && !battery.gpu_telemetry);
         assert_eq!(plan.next(battery), Some(battery));

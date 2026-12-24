@@ -23,6 +23,58 @@ use crate::{AppState, AutoRuleRow, CurvePoint, OemItemRow, OemPkgRow, SampleRow}
 /// Samples kept for the trend canvas: 15 minutes at 1 Hz, so the 1/5/15 min
 /// window selector is truthful.
 pub const HISTORY_CAP: usize = 900;
+
+pub fn file_assoc_rows(assoc: &msilt_core::FileAssocState, category: i32) -> Vec<crate::FileAssocRow> {
+    assoc.entries.iter().filter(|entry| category == 0 || entry.category.index() == category)
+        .map(|entry| crate::FileAssocRow {
+            ext: entry.ext.clone().into(),
+            badge: entry.ext.to_ascii_uppercase().into(),
+            app_name: if entry.current_app_name.is_empty() { "系统默认".into() } else { entry.current_app_name.clone().into() },
+            prog_id: entry.current_prog_id.clone().into(),
+            locked: entry.locked,
+            acl_locked: entry.acl_locked,
+            ucpd_protected: entry.ucpd_protected,
+            hijack_suspect: entry.hijack_suspect,
+            suspect_vendor: entry.suspect_vendor.clone().into(),
+            drifted: entry.drifted,
+            custom_ext: entry.custom_ext,
+        }).collect()
+}
+
+pub fn apply_file_assoc(state: &AppState<'_>, assoc: &msilt_core::FileAssocState) {
+    state.set_assoc_guard_enabled(assoc.guard_enabled);
+    state.set_assoc_acl_enabled(assoc.acl_lock_enabled);
+    state.set_assoc_hash_version(i32::from(assoc.hash_version));
+    state.set_assoc_ucpd_active(assoc.ucpd_active);
+    state.set_assoc_has_snapshot(assoc.has_snapshot);
+    state.set_assoc_snapshot_count(assoc.snapshot_count.min(i32::MAX as u32) as i32);
+    state.set_assoc_locked_count(assoc.entries.iter().filter(|entry| entry.locked).count() as i32);
+    state.set_assoc_blocked_total(assoc.blocked_total.to_string().into());
+    state.set_assoc_suspect_count(assoc.entries.iter().filter(|entry| entry.hijack_suspect).count() as i32);
+    state.set_assoc_all_locked(!assoc.entries.is_empty() && assoc.entries.iter().all(|entry| entry.locked));
+    let rows = file_assoc_rows(assoc, state.get_assoc_category());
+    sync_vec_model(state.get_assoc_rows(), rows, |rows| state.set_assoc_rows(rows));
+    let events = assoc.recent_events.iter().map(|event| crate::FileAssocEventRow {
+        time: format_sample_time(event.timestamp_unix_ms).into(),
+        ext: event.ext.clone().into(),
+        expected_name: if event.expected_app_name.is_empty() { event.expected_prog_id.clone().into() } else { event.expected_app_name.clone().into() },
+        tampered_name: if event.tampered_app_name.is_empty() { event.tampered_prog_id.clone().into() } else { event.tampered_app_name.clone().into() },
+        restored: event.restored,
+    }).collect();
+    sync_vec_model(state.get_assoc_events(), events, |events| state.set_assoc_events(events));
+}
+
+pub fn apply_file_assoc_candidates(state: &AppState<'_>, candidates: &[msilt_core::FileAssocCandidate]) {
+    let rows = candidates.iter().map(|candidate| crate::FileAssocCandidateRow {
+        prog_id: candidate.prog_id.clone().into(),
+        app_name: candidate.app_name.clone().into(),
+        is_current: candidate.is_current,
+        is_custom: candidate.is_custom,
+        hijack_suspect: candidate.hijack_suspect,
+    }).collect();
+    sync_vec_model(state.get_assoc_candidates(), rows, |rows| state.set_assoc_candidates(rows));
+}
+
 /// Rows kept for the visible sample table (the `ScrollView` shows these).
 pub const SAMPLE_ROWS: usize = 40;
 /// Maximum vertices per rendered polyline. Longer series are decimated so a
@@ -416,16 +468,29 @@ pub fn apply_snapshot(state: &AppState<'_>, snapshot: &SystemSnapshot, demo: boo
     apply_battery_detail(state, hardware.battery_detail);
 }
 
+pub fn format_battery_rate(rate_mw: Option<i32>) -> SharedString {
+    rate_mw.map_or_else(
+        || "—".into(),
+        |mw| {
+            let watts = f64::from(mw) / 1000.0;
+            if watts.abs() < 0.05 {
+                "0.0 W".into()
+            } else if watts > 0.0 {
+                format!("+{watts:.1} W").into()
+            } else {
+                format!("{watts:.1} W").into()
+            }
+        },
+    )
+}
+
 pub fn apply_battery_detail(state: &AppState<'_>, detail: Option<BatteryDetail>) {
     if let Some(detail) = detail {
         state.set_battery_designed(detail.designed_capacity_mwh.map_or_else(|| "—".into(), |mwh| format!("{:.1} Wh", f64::from(mwh) / 1000.0)).into());
         state.set_battery_full(detail.full_charged_capacity_mwh.map_or_else(|| "—".into(), |mwh| format!("{:.1} Wh", f64::from(mwh) / 1000.0)).into());
         state.set_battery_health(detail.health_tenths_percent.map_or_else(|| "—".into(), |t| format!("{:.1}%", f64::from(t) / 10.0)).into());
         state.set_battery_voltage(detail.voltage_mv.map_or_else(|| "—".into(), |mv| format!("{:.2} V", f64::from(mv) / 1000.0)).into());
-        state.set_battery_rate(detail.rate_mw.map_or_else(|| "—".into(), |mw| {
-            let sign = if mw > 0 { "+" } else { "" };
-            format!("{sign}{:.1} W", f64::from(mw) / 1000.0)
-        }).into());
+        state.set_battery_rate(format_battery_rate(detail.rate_mw));
         state.set_battery_cycles(detail.cycle_count.map_or_else(|| "—".into(), |c| format!("{c} 次")).into());
     } else {
         state.set_battery_designed("—".into());
@@ -886,5 +951,15 @@ mod tests {
         assert_eq!(history.push(&at(4_000, Some(72), Some(52))), (Some(72), Some(51)));
         // A >5 s sampling gap resets EMA so stale history does not drag the live readout.
         assert_eq!(history.push(&at(12_000, Some(55), Some(45))), (Some(55), Some(45)));
+    }
+
+    #[test]
+    fn battery_rate_formatting_avoids_negative_zero() {
+        assert_eq!(format_battery_rate(None).as_str(), "—");
+        assert_eq!(format_battery_rate(Some(47_725)).as_str(), "+47.7 W");
+        assert_eq!(format_battery_rate(Some(-11_800)).as_str(), "-11.8 W");
+        assert_eq!(format_battery_rate(Some(-15)).as_str(), "0.0 W");
+        assert_eq!(format_battery_rate(Some(0)).as_str(), "0.0 W");
+        assert_eq!(format_battery_rate(Some(20)).as_str(), "0.0 W");
     }
 }

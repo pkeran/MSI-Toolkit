@@ -397,6 +397,7 @@ fn write_rule(out: &mut String, rule: &AutomationRule, limits: RuleLimits) -> fm
                 OsdKind::CoolerBoost => "coolerBoost",
                 OsdKind::DisplayRefreshRate => "displayRefreshRate",
                 OsdKind::AutomationApplied => "automationApplied",
+                OsdKind::FileAssocRestored => "fileAssocRestored",
             }),
             string,
         )?;

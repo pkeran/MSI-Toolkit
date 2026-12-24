@@ -39,6 +39,7 @@ pub(crate) struct ConfigStore {
     persist_diagnostics: bool,
     preserve_corrupt: bool,
     preserve_corrupt_fans: bool,
+    preserve_corrupt_assoc: bool,
 }
 
 impl ConfigStore {
@@ -55,6 +56,7 @@ impl ConfigStore {
             persist_diagnostics,
             preserve_corrupt: false,
             preserve_corrupt_fans: false,
+            preserve_corrupt_assoc: false,
         })
     }
 
@@ -66,6 +68,7 @@ impl ConfigStore {
             persist_diagnostics: true,
             preserve_corrupt: false,
             preserve_corrupt_fans: false,
+            preserve_corrupt_assoc: false,
         }
     }
 
@@ -91,6 +94,39 @@ impl ConfigStore {
                 FanProfileStore::default()
             }
         }
+    }
+
+    pub(crate) fn load_file_assoc(&mut self) -> msilt_core::FileAssocGuardConfig {
+        match self.read_file_assoc() {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => msilt_core::FileAssocGuardConfig::default(),
+            Err(error) => {
+                self.preserve_corrupt_assoc=error.kind()==io::ErrorKind::InvalidData;
+                eprintln!("msilt-daemon: file-assoc-guard.json could not be loaded: {error}");
+                msilt_core::FileAssocGuardConfig::default()
+            }
+        }
+    }
+    fn read_file_assoc(&self) -> io::Result<Option<msilt_core::FileAssocGuardConfig>> {
+        let _user=self.impersonate()?;
+        match checked_directory(&self.directory) {
+            Err(e) if e.kind()==io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        }
+        let file=match OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(self.directory.join("file-assoc-guard.json")) {
+            Err(e) if e.kind()==io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        let meta=file.metadata()?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0!=0 { return Err(denied("file-assoc-guard.json must be a regular file")); }
+        let mut bytes=Vec::new(); file.take((msilt_core::MAX_FILE_ASSOC_CONFIG_BYTES+1) as u64).read_to_end(&mut bytes)?;
+        msilt_core::FileAssocGuardConfig::parse_json(&bytes).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData,e))
+    }
+    pub(crate) fn save_file_assoc(&mut self,cfg: &msilt_core::FileAssocGuardConfig) -> io::Result<()> {
+        let bytes=cfg.encode_json().map_err(|e| io::Error::new(io::ErrorKind::InvalidData,e))?;
+        let _user=self.impersonate()?;
+        self.write_atomic("file-assoc-guard.json",&bytes,self.preserve_corrupt_assoc)?;
+        self.preserve_corrupt_assoc=false; Ok(())
     }
 
     pub(crate) fn load_automation(&self) -> RuleEngine {
@@ -482,6 +518,22 @@ mod tests {
             })
             .count();
         assert_eq!(corrupt_backups, 1);
+    }
+
+    #[test]
+    fn file_assoc_persists_and_preserves_corrupt_file() {
+        let mut fixture=Fixture::new();
+        let mut cfg=msilt_core::FileAssocGuardConfig::default();
+        assert_eq!(fixture.0.load_file_assoc(),cfg);
+        cfg.blocked_total=42;
+        cfg.pinned.push(msilt_core::FileAssocPinnedRule { ext:".msilt_unit_probe".into(),prog_id:"MSIToolkit.Probe".into(),app_name:"探针".into() });
+        fixture.0.save_file_assoc(&cfg).unwrap(); assert_eq!(fixture.0.load_file_assoc(),cfg);
+        let file=fixture.0.directory.join("file-assoc-guard.json");
+        fs::write(&file,b"{invalid json").unwrap();
+        assert_eq!(fixture.0.load_file_assoc(),msilt_core::FileAssocGuardConfig::default());
+        fixture.0.save_file_assoc(&cfg).unwrap(); assert_eq!(fixture.0.load_file_assoc(),cfg);
+        let backups: Vec<_>=fs::read_dir(&fixture.0.directory).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".corrupt")).collect();
+        assert_eq!(backups.len(),1); assert_eq!(fs::read(backups[0].path()).unwrap(),b"{invalid json");
     }
 
     #[test]

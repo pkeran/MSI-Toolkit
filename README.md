@@ -40,7 +40,12 @@
 .\scripts\verify-all.ps1
 
 # 本地打包 MSI-Toolkit-Setup.exe（需 Inno Setup 6）、MSI-Toolkit-win64.zip 与 SHA256SUMS.txt
+# 附加 -CleanBuildCache 可在打包校验完成后自动将 Cargo 构建缓存移入回收站
 .\scripts\package.ps1
+
+# 查看或安全清理工作区构建缓存（默认移入回收站，保留 dist\ 与 target\diagnostics\）
+.\scripts\clean-workspace.ps1 -Mode Status
+.\scripts\clean-workspace.ps1
 
 # 推送新版本 Tag 触发 GitHub Actions 自动构建并发布 Release
 git tag v0.1.4

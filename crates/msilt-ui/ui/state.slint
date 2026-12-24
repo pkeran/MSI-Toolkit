@@ -52,6 +52,36 @@ export struct OemPkgRow {
     note: string,
 }
 
+export struct FileAssocRow {
+    ext: string,
+    badge: string,
+    app-name: string,
+    prog-id: string,
+    locked: bool,
+    acl-locked: bool,
+    ucpd-protected: bool,
+    hijack-suspect: bool,
+    suspect-vendor: string,
+    drifted: bool,
+    custom-ext: bool,
+}
+
+export struct FileAssocCandidateRow {
+    prog-id: string,
+    app-name: string,
+    is-current: bool,
+    is-custom: bool,
+    hijack-suspect: bool,
+}
+
+export struct FileAssocEventRow {
+    time: string,
+    ext: string,
+    expected-name: string,
+    tampered-name: string,
+    restored: bool,
+}
+
 // ── Formatting helpers (no fake zeros, ever) ────────────────────────────────
 
 export global Fmt {
@@ -133,6 +163,7 @@ export global AppState {
     callback curve-edit(channel: int, index: int, duty: int);
     callback zone-edit(index: int, additive: bool);
     callback zone-hsv(h: float, s: float, v: float);
+    callback assoc-select(ext: string, prog-id: string);
 
     // ── shell ──
     in-out property <int> page: 0;
@@ -311,6 +342,27 @@ export global AppState {
     in-out property <bool> osd-enabled: false;
     in-out property <bool> gpu-telemetry: false;
 
+    // ── default applications & anti-hijacking guard ──
+    in-out property <bool> assoc-loaded: false;
+    in-out property <bool> assoc-busy: false;
+    in-out property <bool> assoc-guard-enabled: false;
+    in-out property <bool> assoc-acl-enabled: false;
+    in-out property <bool> assoc-ucpd-active: false;
+    in-out property <int> assoc-hash-version: 0;
+    in-out property <bool> assoc-has-snapshot: false;
+    in-out property <int> assoc-snapshot-count: 0;
+    in-out property <int> assoc-locked-count: 0;
+    in-out property <string> assoc-blocked-total: "0";
+    in-out property <int> assoc-suspect-count: 0;
+    in-out property <bool> assoc-all-locked: false;
+    in-out property <int> assoc-category: 0;
+    in-out property <string> assoc-expanded-ext: "";
+    in-out property <bool> assoc-candidates-loading: false;
+    in-out property <[FileAssocRow]> assoc-rows: [];
+    in-out property <[FileAssocCandidateRow]> assoc-candidates: [];
+    in-out property <[FileAssocEventRow]> assoc-events: [];
+    out property <bool> assoc-interactive: interactive && assoc-loaded && !assoc-busy;
+
     // ── system, startup & MSI OEM manager ──
     in-out property <bool> startup-enabled: false;
     in-out property <string> startup-mode-label: "未检测";
@@ -352,6 +404,7 @@ export global AppState {
         if page == 4 { return "键盘灯效"; }
         if page == 5 { return "自动化"; }
         if page == 6 { return "监控与提示"; }
+        if page == 7 { return "默认应用保护"; }
         return "系统与工具";
     }
 
@@ -363,6 +416,7 @@ export global AppState {
         if page == 4 { return "24 区自定义灯效、亮度与快速预设"; }
         if page == 5 { return "按供电与锁屏状态自动切换硬件配置"; }
         if page == 6 { return "实时温度风扇监控与屏幕悬浮提示"; }
+        if page == 7 { return "默认打开方式、快照与实时防篡改守护"; }
         return "开机自启、软件更新、MSI 官方软件管理与硬件信息";
     }
 }

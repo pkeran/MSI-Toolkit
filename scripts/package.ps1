@@ -10,7 +10,8 @@
 param(
     [switch]$SkipBuild,
     [string]$BinaryDir,
-    [string]$OutputDir
+    [string]$OutputDir,
+    [switch]$CleanBuildCache
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,6 +41,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $BinaryDir 'msilt-setup.exe') -Destination (Join-Path $DistDir 'uninstall.exe') -Force
     Copy-Item -LiteralPath (Join-Path $Root 'scripts\install.ps1') -Destination (Join-Path $DistDir 'install.ps1') -Force
     Copy-Item -LiteralPath (Join-Path $Root 'scripts\uninstall.ps1') -Destination (Join-Path $DistDir 'uninstall.ps1') -Force
+    Copy-Item -LiteralPath (Join-Path $Root 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $DistDir 'THIRD_PARTY_NOTICES.md') -Force
 
     $installCmd = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0install.ps1`" -SourceDir `"%~dp0.`"`r`nif %errorlevel% neq 0 (`r`n    echo [ERROR] MSI-Toolkit installation failed ^(code %errorlevel%^).`r`n    pause`r`n    exit /b %errorlevel%`r`n)`r`necho [OK] MSI-Toolkit installed and launched.`r`ntimeout /t 2 /nobreak >nul`r`n"
     $uninstallCmd = "@echo off`r`nsetlocal`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0uninstall.ps1`"`r`nif %errorlevel% neq 0 (`r`n    echo [ERROR] MSI-Toolkit uninstallation failed ^(code %errorlevel%^).`r`n    pause`r`n    exit /b %errorlevel%`r`n)`r`necho [OK] MSI-Toolkit uninstalled cleanly.`r`ntimeout /t 2 /nobreak >nul`r`n"
@@ -60,6 +62,7 @@ MSI-Toolkit (Windows 11 Native Release Bundle)
     if (-not $iscc) { throw 'Install Inno Setup 6: winget install --id JRSoftware.InnoSetup -e' }
     $translation = Join-Path $Root 'target\ChineseSimplified-6.7.3.isl'
     if (-not (Test-Path -LiteralPath $translation)) {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $translation) -Force | Out-Null
         Invoke-WebRequest 'https://raw.githubusercontent.com/jrsoftware/issrc/is-6_7_3/Files/Languages/Unofficial/ChineseSimplified.isl' -UseBasicParsing -OutFile $translation
     }
     if ((Get-FileHash -LiteralPath $translation).Hash -ne '7D544B9BB1D142CFA11F2E5D3CC8ABE2E55F8E066C5124E3772675AA236E1278') { throw 'Incorrect Inno Setup translation' }
@@ -70,7 +73,7 @@ MSI-Toolkit (Windows 11 Native Release Bundle)
     if (-not (Test-Path -LiteralPath $SetupPath -PathType Leaf)) { throw "Expected packed installer missing: $SetupPath" }
 
     Write-Host '[4/4] Creating dist\MSI-Toolkit-win64.zip & dist\SHA256SUMS.txt...' -ForegroundColor Cyan
-    $payload = 'msilt-daemon.exe','msilt-ui.exe','msilt-cli.exe','msilt-probe.exe','uninstall.exe','install.ps1','install.cmd','uninstall.ps1','uninstall.cmd','README.txt' | ForEach-Object { Join-Path $DistDir $_ }
+    $payload = 'msilt-daemon.exe','msilt-ui.exe','msilt-cli.exe','msilt-probe.exe','uninstall.exe','install.ps1','install.cmd','uninstall.ps1','uninstall.cmd','README.txt','THIRD_PARTY_NOTICES.md' | ForEach-Object { Join-Path $DistDir $_ }
     Compress-Archive -LiteralPath $payload -DestinationPath $ZipPath -CompressionLevel Optimal -Force
 
     $SumPath = Join-Path $OutputDir 'SHA256SUMS.txt'
@@ -85,6 +88,17 @@ MSI-Toolkit (Windows 11 Native Release Bundle)
     $zipBytes = (Get-Item -LiteralPath $ZipPath).Length
     $folderBytes = (Get-ChildItem -LiteralPath $DistDir -File | Measure-Object -Property Length -Sum).Sum
     Write-Host ("Release ready:`n  Setup EXE : {0} ({1:N2} MiB) SHA256={2}`n  ZIP Bundle: {3} ({4:N2} MiB, {5:N2} MiB unpacked) SHA256={6}" -f $SetupPath, ($setupBytes / 1MB), $setupHash, $ZipPath, ($zipBytes / 1MB), ($folderBytes / 1MB), $zipHash) -ForegroundColor Green
+
+    $cleanScript = Join-Path $PSScriptRoot 'clean-workspace.ps1'
+    if ($CleanBuildCache -and (Test-Path -LiteralPath $cleanScript)) {
+        Write-Host '[Cleanup] Moving Cargo build caches to Recycle Bin (-CleanBuildCache)...' -ForegroundColor Cyan
+        & $cleanScript -Mode All
+    } elseif (-not $env:CI -and (Test-Path -LiteralPath (Join-Path $Root 'target'))) {
+        $targetBytes = (Get-ChildItem -LiteralPath (Join-Path $Root 'target') -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+        if ($targetBytes -ge 4GB) {
+            Write-Warning ("target\ is currently {0:N2} GiB. Run .\scripts\clean-workspace.ps1 (or re-run package.ps1 -CleanBuildCache) to recycle build caches." -f ($targetBytes / 1GB))
+        }
+    }
 } finally {
     Pop-Location
 }

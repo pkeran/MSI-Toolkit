@@ -830,6 +830,29 @@ fn battery_subscription_polls_only_while_subscribed_without_bumping_revision() {
 }
 
 #[test]
+fn dashboard_battery_read_survives_a_busy_telemetry_worker() {
+    let gate = Arc::new(Gate::default());
+    let host = Fixture::start(None, Some(gate.clone()));
+    let mut ui = host.client();
+    ui.hello(ClientKind::Ui);
+    subscribe(&mut ui, Subscriptions {
+        state: true,
+        telemetry: true,
+        battery: true,
+        ..Default::default()
+    });
+    ui.event(|event| matches!(event, IpcEvent::BatteryTick { .. }));
+    wait_for(Duration::from_secs(2), || gate.entered.load(Acquire));
+    // The next battery read becomes due while telemetry still holds the worker.
+    thread::sleep(Duration::from_millis(2100));
+    gate.release();
+    wait_for(WAIT, || host.counts.battery_samples.load(Acquire) >= 2);
+    assert!(host.armed() && host.battery_armed());
+    subscribe(&mut ui, Subscriptions { state: true, ..Default::default() });
+    wait_for(WAIT, || !host.armed() && !host.battery_armed());
+}
+
+#[test]
 fn queued_ttl_and_disconnect_never_execute_waiting_controls() {
     let gate = Arc::new(Gate::default());
     let host = Fixture::start(Some(gate.clone()), None);

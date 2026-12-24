@@ -64,6 +64,7 @@ Source: "{#Payload}\uninstall.exe"; DestName: "msilt-preflight.exe"; Flags: dont
 Source: "{#Payload}\msilt-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Payload}\msilt-probe.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Payload}\msilt-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Payload}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Payload}\msilt-ui.exe"; DestDir: "{app}"; Flags: ignoreversion; AfterInstall: StartBackend
 
 [Icons]
@@ -71,8 +72,8 @@ Name: "{group}\MSI-Toolkit"; Filename: "{app}\msilt-ui.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\MSI-Toolkit"; Filename: "{app}\msilt-ui.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\msilt-ui.exe"; Description: "{cm:LaunchProgram,MSI-Toolkit}"; Flags: nowait postinstall skipifsilent runasoriginaluser
-Filename: "{app}\msilt-ui.exe"; Flags: nowait runasoriginaluser; Check: IsAppUpdate
+Filename: "{app}\msilt-maintenance.exe"; Parameters: "--wizard-launch"; Description: "{cm:LaunchProgram,MSI-Toolkit}"; Flags: nowait postinstall skipifsilent runascurrentuser
+Filename: "{app}\msilt-maintenance.exe"; Parameters: "--wizard-launch"; Flags: nowait runascurrentuser; Check: IsAppUpdate
 
 [UninstallDelete]
 Type: files; Name: "{app}\uninstall.exe"
@@ -81,6 +82,7 @@ Type: files; Name: "{app}\install.cmd"
 Type: files; Name: "{app}\uninstall.ps1"
 Type: files; Name: "{app}\uninstall.cmd"
 Type: files; Name: "{app}\README.txt"
+Type: files; Name: "{app}\THIRD_PARTY_NOTICES.md"
 Type: files; Name: "{app}\startup-check-*.txt"
 Type: files; Name: "{app}\*.new"
 Type: files; Name: "{app}\*.tmp"

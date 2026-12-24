@@ -14,11 +14,12 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
 use crate::{
     automation_rules,
+    assoc_guard::AssocWatcher,
     config_store::ConfigStore,
     desktop::UiSender,
     events::*,
     hal_executor::{
-        self as hal, Applied, Completion, Executor, Observation, SystemTask, Ticket, Work, unix_ms,
+        self as hal, Applied, AssocTask, Completion, Executor, Observation, SystemTask, Ticket, Work, unix_ms,
     },
     iocp::*,
     lease::{LeaseArbiter, observed},
@@ -32,7 +33,7 @@ const MAX_TRANSACTIONS: usize = 32;
 const MAX_ACTIONS: usize = 32;
 const MAX_ENGINE_EVENTS: usize = 64;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-const BATTERY_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+const BATTERY_SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
 const INSPECT_BUDGET: Duration = Duration::from_secs(10);
 const SAMPLE_BUDGET: Duration = Duration::from_secs(3);
 const CONTROL_BUDGET: Duration = Duration::from_secs(12);
@@ -90,6 +91,11 @@ pub(crate) fn run(
 ) -> io::Result<()> {
     let config = store.load();
     let fan_profiles = store.load_fan_profiles();
+    let file_assoc=store.load_file_assoc();
+    let assoc_requested=!readonly && file_assoc.has_active_locks();
+    let mut assoc_watcher=AssocWatcher::new(&port,security.interactive_token.clone());
+    assoc_watcher.set_active(assoc_requested)?;
+    let assoc_token=security.interactive_token.clone();
     let engine = if load_stored_rules {
         store.load_automation()
     } else {
@@ -104,6 +110,10 @@ pub(crate) fn run(
         store,
         config,
         fan_profiles,
+        file_assoc,
+        assoc_watcher,
+        assoc_token,
+        assoc_requested,
         config_revision: 0,
         snapshot: Arc::default(),
         observation: None,
@@ -183,6 +193,7 @@ impl Origin {
 }
 
 enum Command {
+    Assoc(AssocTask),
     Change(ControlChange),
     Release(ControlTarget),
     ResetFanMode,
@@ -202,6 +213,7 @@ struct Greeting {
 }
 
 enum Inflight {
+    Assoc { source: Origin,write: bool },
     Inspect,
     System {
         source: Origin,
@@ -272,12 +284,12 @@ impl BatteryTelemetry {
         true
     }
 
-    fn due(&mut self, now: Instant) -> bool {
-        if self.next.is_none_or(|next| now < next) {
-            return false;
-        }
+    fn due(&self, now: Instant) -> bool {
+        self.next.is_some_and(|next| now >= next)
+    }
+
+    fn submitted(&mut self, now: Instant) {
         self.next = Some(now + BATTERY_SAMPLE_INTERVAL);
-        true
     }
 }
 
@@ -288,6 +300,10 @@ struct Coordinator {
     store: ConfigStore,
     config: AppConfig,
     fan_profiles: FanProfileStore,
+    file_assoc: FileAssocGuardConfig,
+    assoc_watcher: AssocWatcher,
+    assoc_token: Arc<std::os::windows::io::OwnedHandle>,
+    assoc_requested: bool,
     config_revision: u64,
     snapshot: Arc<SystemSnapshot>,
     observation: Option<Observation>,
@@ -420,6 +436,7 @@ impl Coordinator {
                     }
                 }
                 WAKE_TIMER => self.timer.fired(),
+                WAKE_ASSOC => { self.assoc_requested=!self.readonly && self.file_assoc.has_active_locks(); },
                 _ => {
                     if let Some(request) = self.pipe.completed(packet, now) {
                         self.request(request);
@@ -537,6 +554,17 @@ impl Coordinator {
                 expected_revision,
                 config,
             } => self.set_config(expected_revision, config),
+            IpcCommand::GetFileAssocState {} => {
+                self.enqueue(Job { source,expected:0,until,command:Command::Assoc(AssocTask::Inspect) }); return;
+            },
+            IpcCommand::GetFileAssocCandidates { ext } => {
+                self.enqueue(Job { source,expected:0,until,command:Command::Assoc(AssocTask::Candidates(ext)) }); return;
+            },
+            IpcCommand::ManageFileAssoc { action } => {
+                if self.readonly { Err(ErrorCode::WriteNotAllowed) } else {
+                    self.enqueue(Job { source,expected:0,until,command:Command::Assoc(AssocTask::Manage(action)) }); return;
+                }
+            },
             IpcCommand::GetSystemTools {} => {
                 self.enqueue(Job {
                     source,
@@ -797,7 +825,8 @@ impl Coordinator {
             let source = match flight.kind {
                 Inflight::Control { source, .. }
                 | Inflight::ResetFanMode { source }
-                | Inflight::System { source, .. } => Some(source),
+                | Inflight::System { source, .. }
+                | Inflight::Assoc { source, .. } => Some(source),
                 _ => None,
             };
             if let Some(Origin::Pipe { peer, .. }) = source {
@@ -815,6 +844,10 @@ impl Coordinator {
     fn schedule(&mut self, now: Instant, sample_due: bool, battery_due: bool) {
         if self.flight.is_some() || self.late_read.is_some() {
             return;
+        }
+        if self.assoc_requested && !self.readonly && !self.quarantine {
+            self.assoc_requested=false;
+            if self.begin_assoc(Origin::Automatic,AssocTask::EnforceFileAssoc,now+SYSTEM_WRITE_BUDGET,now) { return; }
         }
         if self.active() && !self.quarantine && self.inspect_requested {
             let topology = std::mem::take(&mut self.topology_requested);
@@ -927,17 +960,21 @@ impl Coordinator {
                 return;
             }
         }
-        if sample_due {
+        // Keep a due battery read pending while the worker is busy, and service
+        // it before the one-second telemetry tick so the two cannot starve it.
+        if battery_due {
+            if self.submit(
+                Work::SampleBattery,
+                Inflight::SampleBattery(self.battery_telemetry.generation),
+                now + SAMPLE_BUDGET,
+                None,
+            ) {
+                self.battery_telemetry.submitted(now);
+            }
+        } else if sample_due {
             self.submit(
                 Work::Sample,
                 Inflight::Sample(self.telemetry.generation),
-                now + SAMPLE_BUDGET,
-                None,
-            );
-        } else if battery_due {
-            self.submit(
-                Work::SampleBattery,
-                Inflight::SampleBattery(self.battery_telemetry.generation),
                 now + SAMPLE_BUDGET,
                 None,
             );
@@ -1001,6 +1038,7 @@ impl Coordinator {
     }
 
     fn begin_control(&mut self, request: Job, now: Instant) -> bool {
+        if let Command::Assoc(task)=request.command { return self.begin_assoc(request.source,task,request.until,now); }
         if let Command::System(task) = request.command {
             return self.begin_system(request.source, task, request.until, now);
         }
@@ -1021,6 +1059,7 @@ impl Coordinator {
         }
         let source = request.source;
         let (change, release) = match request.command {
+            Command::Assoc(_) => unreachable!("association work dispatched separately"),
             Command::System(_) => unreachable!("system work dispatched separately"),
             Command::ResetFanMode => {
                 return self.begin_reset_fan_mode(source, now, Some(request.until));
@@ -1097,6 +1136,19 @@ impl Coordinator {
             return false;
         }
         true
+    }
+
+    fn begin_assoc(&mut self,source: Origin,task: AssocTask,until: Instant,now: Instant) -> bool {
+        let write=task.mutates();
+        let error=if now>=until { Some(ErrorCode::RequestExpired) }
+            else if write && self.readonly { Some(ErrorCode::WriteNotAllowed) }
+            else if self.quarantine { Some(ErrorCode::BackendUnavailable) }
+            else { None };
+        if let Some(e)=error { self.system_reply(source,Err(e)); return false; }
+        if write { crate::assoc_guard::suppress(&self.assoc_watcher.suppression); }
+        let work=Work::FileAssoc { task,config:self.file_assoc.clone(),token:self.assoc_token.clone(),suppression:self.assoc_watcher.suppression.clone(),readonly:self.readonly };
+        if self.submit(work,Inflight::Assoc { source,write },now+if write { SYSTEM_WRITE_BUDGET } else { SYSTEM_READ_BUDGET },Some(until)) { true }
+        else { self.system_reply(source,Err(ErrorCode::BackendUnavailable)); false }
     }
 
     fn begin_system(
@@ -1314,6 +1366,26 @@ impl Coordinator {
         };
         let same_epoch = flight.epoch == self.epoch;
         match (flight.kind, completion) {
+            (Inflight::Assoc { source,write },Completion::FileAssoc { config,mut result,changed,restored,error_state }) => {
+                let was_active=self.file_assoc.has_active_locks();
+                self.file_assoc=config;
+                if !was_active && self.file_assoc.has_active_locks() { self.assoc_requested=!self.readonly; }
+                if write || changed {
+                    if let Err(e)=self.store.save_file_assoc(&self.file_assoc) {
+                        self.store.diagnostic(&format!("file association config save failed: {e}")); result=Err(ErrorCode::WriteFailed);
+                    }
+                    if let Err(e)=self.assoc_watcher.set_active(!self.readonly && self.file_assoc.has_active_locks()) {
+                        self.store.diagnostic(&format!("file association watcher failed: {e}")); result=Err(ErrorCode::BackendUnavailable);
+                    }
+                    if changed || matches!(source,Origin::Pipe { .. }) {
+                        if let Ok(IpcReply::FileAssocState { state })=&result { self.pipe.send_file_assoc(state); }
+                        else if let Some(state)=error_state { self.pipe.send_file_assoc(&state); }
+                    }
+                }
+                if restored>0 { self.notify(OsdKind::FileAssocRestored); }
+                self.system_reply(source,result);
+            },
+            (Inflight::Assoc { source,.. },Completion::Skipped(error)) => self.system_reply(source,Err(error)),
             (Inflight::System { source, write }, Completion::SystemTools(result)) => {
                 self.inspect_requested |= write;
                 self.system_reply(source, result);
@@ -1651,6 +1723,11 @@ impl Coordinator {
                 });
                 return;
             }
+            Inflight::Assoc { source,.. } => {
+                self.store.diagnostic("watchdog: association transaction exceeded budget");
+                self.quarantine=true;
+                self.system_reply(source,Err(ErrorCode::TimedOut));
+            },
             Inflight::System { source, .. } => {
                 self.store.diagnostic(
                     "watchdog: system tools transaction exceeded budget; entering quarantine",
@@ -1998,7 +2075,7 @@ impl Coordinator {
         [
             self.pipe.next_deadline(),
             self.telemetry.next,
-            self.battery_telemetry.next,
+            self.battery_telemetry.next.filter(|_| worker_idle),
             self.inspect_retry_at,
             self.pending_fan_restore_at,
             self.boot_gpu_oc_at,
@@ -2146,6 +2223,7 @@ impl Coordinator {
                 .display_refresh_hz
                 .map(|hz| ("屏幕刷新率", format!("{hz} Hz"))),
             OsdKind::AutomationApplied => Some(("MSI-Toolkit", "已应用自动化规则".into())),
+            OsdKind::FileAssocRestored => Some(("已拦截默认应用篡改", "已恢复固定的默认应用".into())),
         };
         if let Some((title, detail)) = text {
             self.ui(UiEvent::ShowOsd {
@@ -2203,5 +2281,25 @@ fn osd_kind(target: ControlTarget) -> Option<OsdKind> {
         ControlTarget::CoolerBoost {} => Some(OsdKind::CoolerBoost),
         ControlTarget::DisplayRefreshRate {} => Some(OsdKind::DisplayRefreshRate),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battery_read_stays_due_until_submitted_and_stops_when_unsubscribed() {
+        let now = Instant::now();
+        let mut battery = BatteryTelemetry::default();
+        assert!(!battery.due(now));
+        assert!(battery.set(true, now));
+        assert!(battery.due(now));
+        assert!(battery.due(now + Duration::from_secs(1)));
+        battery.submitted(now + Duration::from_secs(1));
+        assert!(!battery.due(now + Duration::from_secs(3)));
+        assert!(battery.due(now + Duration::from_secs(4)));
+        assert!(battery.set(false, now + Duration::from_secs(4)));
+        assert!(!battery.due(now + Duration::from_secs(10)));
     }
 }

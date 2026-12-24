@@ -1020,6 +1020,17 @@ impl Applied {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum AssocTask {
+    Inspect,
+    Candidates(String),
+    Manage(FileAssocAction),
+    EnforceFileAssoc,
+}
+impl AssocTask {
+    pub(crate) fn mutates(&self) -> bool { matches!(self,Self::Manage(_)|Self::EnforceFileAssoc) }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum SystemTask {
     Inspect,
@@ -1034,6 +1045,13 @@ impl SystemTask {
 }
 
 pub(crate) enum Work {
+    FileAssoc {
+        task: AssocTask,
+        config: FileAssocGuardConfig,
+        token: Arc<std::os::windows::io::OwnedHandle>,
+        suppression: Arc<std::sync::atomic::AtomicU64>,
+        readonly: bool,
+    },
     Inspect {
         topology: bool,
     },
@@ -1057,6 +1075,7 @@ pub(crate) enum Work {
 
 fn allowed_work(work: &Work, inbox: &Inbox) -> bool {
     match work {
+        Work::FileAssoc { .. } => true,
         Work::SystemTools {
             task: SystemTask::Inspect,
             ..
@@ -1071,6 +1090,7 @@ fn allowed_work(work: &Work, inbox: &Inbox) -> bool {
 }
 
 pub(crate) enum Completion {
+    FileAssoc { config: FileAssocGuardConfig, result: Result<IpcReply,ErrorCode>, changed: bool, restored: u32,error_state: Option<FileAssocState> },
     Inspect(HalResult<Observation>, Option<u16>),
     Applied(Applied),
     Sample(HalResult<TelemetrySample>),
@@ -1214,12 +1234,15 @@ impl Executor {
                                 Completion::Skipped(ErrorCode::RequestExpired)
                             } else if !allowed_work(&work, &inbox) || Instant::now() >= budget_by {
                                 Completion::Skipped(ErrorCode::NotReady)
+                            } else if let Work::FileAssoc { task,config,token,suppression,readonly }=work {
+                                execute_file_assoc(task,config,&token,&suppression,readonly,&ticket)
                             } else {
                                 let backend = backend.get_or_insert_with(|| {
                                     factory.take().expect("fresh HAL factory")()
                                 });
                                 backend.device.set_gpu_telemetry(gpu_telemetry.enabled.load(Ordering::Acquire));
                                 match work {
+                                    Work::FileAssoc { .. } => unreachable!("association work has no hardware dependency"),
                                     Work::Inspect { topology } => {
                                         let result = backend.inspect();
                                         let count = (topology
@@ -1320,6 +1343,61 @@ impl Executor {
         }).is_err() {
             self.gpu_telemetry.queued.store(false, Ordering::Release);
         }
+    }
+}
+
+#[inline(never)]
+fn execute_file_assoc(task: AssocTask,mut config: FileAssocGuardConfig,token: &std::os::windows::io::OwnedHandle,suppression: &std::sync::atomic::AtomicU64,readonly: bool,ticket: &Ticket) -> Completion {
+    let mut changed=false; let mut restored=0; let mutates=task.mutates();
+    let result=(|| {
+        if mutates && readonly { return Err(ErrorCode::WriteNotAllowed); }
+        let _user=crate::security::Impersonation::user(token).map_err(|_| ErrorCode::AccessDenied)?;
+        if mutates {
+            if !ticket.start_write() { return Err(ErrorCode::NotReady); }
+            crate::assoc_guard::suppress(suppression);
+        }
+        changed=mutates;
+        let reply=match task {
+            AssocTask::Inspect => Ok(IpcReply::FileAssocState { state:msilt_hal::file_assoc::inspect_state(&config) }),
+            AssocTask::Candidates(raw) => {
+                let ext=normalize_extension(&raw).ok_or(ErrorCode::ValidationFailed)?;
+                Ok(IpcReply::FileAssocCandidates { candidates:msilt_hal::file_assoc::registry::list_candidates(&ext),ext })
+            },
+            AssocTask::Manage(FileAssocAction::EnforceNow {}) | AssocTask::EnforceFileAssoc => {
+                let outcome=msilt_hal::file_assoc::enforce_locked_rules(&mut config,unix_ms());
+                changed=outcome.changed;
+                restored=outcome.restored;
+                let mut state=msilt_hal::file_assoc::inspect_state(&config); state.summary=outcome.summary;
+                Ok(IpcReply::FileAssocState { state })
+            },
+            AssocTask::Manage(action) => msilt_hal::file_assoc::execute_action(&mut config,action,unix_ms()).map(|state| IpcReply::FileAssocState { state }).map_err(system_error),
+        };
+        reply
+    })();
+    if mutates { crate::assoc_guard::suppress(suppression); }
+    let error_state=(changed && result.is_err()).then(|| msilt_hal::file_assoc::inspect_state(&config));
+    Completion::FileAssoc { config,result,changed,restored,error_state }
+}
+
+#[cfg(test)]
+mod assoc_tests {
+    use super::*;
+    #[test]
+    fn readonly_association_mutations_are_rejected_before_impersonation() {
+        let token=unsafe { crate::win::own(windows::Win32::System::Threading::CreateEventW(None,true,false,None).unwrap()) };
+        let cfg=FileAssocGuardConfig::default();
+        let completion=execute_file_assoc(AssocTask::Manage(FileAssocAction::ClearEvents {}),cfg.clone(),&token,&std::sync::atomic::AtomicU64::new(0),true,&Ticket::new());
+        let Completion::FileAssoc { config,result,changed,restored,.. }=completion else { panic!("missing association completion"); };
+        assert_eq!(config,cfg); assert_eq!(result,Err(ErrorCode::WriteNotAllowed)); assert!(!changed); assert_eq!(restored,0);
+    }
+    #[test]
+    fn readonly_queries_have_no_hardware_backend_dependency() {
+        let security=crate::security::Security::isolated().unwrap(); let port=Port::new().unwrap();
+        let (inbox,_)=Inbox::new(&port);
+        let mut executor=Executor::new(&port,inbox,Box::new(|| panic!("association query initialized hardware")));
+        executor.submit(Work::FileAssoc { task:AssocTask::Candidates(".msilt_unit_probe".into()),config:FileAssocGuardConfig::default(),token:security.interactive_token.clone(),suppression:Arc::default(),readonly:true },None,Instant::now()+Duration::from_secs(5)).unwrap();
+        port.wait().unwrap();
+        assert!(matches!(executor.completion(),Some(Completion::FileAssoc { result:Ok(IpcReply::FileAssocCandidates { .. }),.. })));
     }
 }
 

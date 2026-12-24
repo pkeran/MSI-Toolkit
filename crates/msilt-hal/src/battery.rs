@@ -211,6 +211,37 @@ fn query<I, O: Default>(
     Ok(output)
 }
 
+/// Unwraps signed-16-bit battery current values that firmware ACPI `_BST`
+/// zero-extended as `u16` and multiplied by `voltage_mv / 1000`.
+///
+/// Observed on MS-17S3 (`17S3EMS1.107`) while the pack loses capacity with AC
+/// connected and `BATTERY_CHARGING` asserted: negative currents such as
+/// `-696 mA` (`0xFD48` = `64,840`) are reported as
+/// `+973,378 mW` (`+973.4 W`) instead of `-10,448 mW` (`-10.4 W`).
+///
+/// Returns `(normalized_mw, wrapped_discharge)`.
+fn normalize_milliwatts(raw_mw: i32, voltage_mv: Option<u32>, power_state: u32) -> (i32, bool) {
+    if raw_mw <= 0
+        || power_state & (BATTERY_POWER_ON_LINE | BATTERY_CHARGING | BATTERY_DISCHARGING)
+            != BATTERY_POWER_ON_LINE | BATTERY_CHARGING
+    {
+        return (raw_mw, false);
+    }
+    let Some(mv) = voltage_mv.filter(|&v| v >= 2_500) else {
+        return (raw_mw, false);
+    };
+    // Any real laptop pack operates well below 32.768 A (~370–550 W). An
+    // implied current in 32,768..=65,535 mA is a two's-complement negative
+    // i16 current treated as unsigned u16.
+    let implied_abs_ma = (f64::from(raw_mw) * 1000.0 / f64::from(mv)).round();
+    if (32_768.0..=65_535.0).contains(&implied_abs_ma) {
+        let signed_ma = implied_abs_ma - 65_536.0;
+        let corrected_mw = (signed_ma * f64::from(mv) / 1000.0).round() as i32;
+        return (corrected_mw, true);
+    }
+    (raw_mw, false)
+}
+
 fn decode(info: &BATTERY_INFORMATION, status: Option<&BATTERY_STATUS>) -> BatteryPack {
     let absolute = info.Capabilities & BATTERY_CAPACITY_RELATIVE == 0;
     let capacity = |n| (n != BATTERY_UNKNOWN_CAPACITY).then_some(n);
@@ -228,7 +259,13 @@ fn decode(info: &BATTERY_INFORMATION, status: Option<&BATTERY_STATUS>) -> Batter
     let rate = status
         .map(|s| s.Rate)
         .filter(|&rate| rate as u32 != BATTERY_UNKNOWN_RATE);
-    let milliwatts = rate.filter(|_| absolute);
+    let (milliwatts, wrapped_discharge) = match rate.filter(|_| absolute).zip(status) {
+        Some((raw_mw, status)) => {
+            let (mw, wrapped) = normalize_milliwatts(raw_mw, voltage, status.PowerState);
+            (Some(mw), wrapped)
+        }
+        None => (None, false),
+    };
     let flags = status.map(|s| s.PowerState);
     BatteryPack {
         capacity_unit: if absolute {
@@ -257,8 +294,8 @@ fn decode(info: &BATTERY_INFORMATION, status: Option<&BATTERY_STATUS>) -> Batter
                 PowerSource::Battery
             }
         }),
-        charging: flags.map(|f| f & BATTERY_CHARGING != 0),
-        discharging: flags.map(|f| f & BATTERY_DISCHARGING != 0),
+        charging: flags.map(|f| !wrapped_discharge && (f & BATTERY_CHARGING != 0)),
+        discharging: flags.map(|f| wrapped_discharge || (f & BATTERY_DISCHARGING != 0)),
     }
 }
 
@@ -320,5 +357,104 @@ mod tests {
         assert_eq!(p.power_source, Some(PowerSource::Ac));
         assert_eq!(p.cycle_count_raw, 0);
         assert_eq!(decode(&info, None).power_source, None);
+    }
+
+    #[test]
+    fn hybrid_power_u16_wrapped_current_decodes_as_negative_discharge() {
+        let info = BATTERY_INFORMATION {
+            DesignedCapacity: 87_395,
+            FullChargedCapacity: 71_071,
+            ..Default::default()
+        };
+        // Real MS-17S3 samples under MSI Hybrid Power (AC online + charging bit set,
+        // while ACPI _BST zero-extends negative i16 current as u16 * voltage_mv / 1000).
+        let cases = [
+            (973_378, 15_012, -10.448, -696.0),
+            (964_746, 14_981, -17.048, -1138.0),
+            (985_840, 15_074, -2.050, -136.0),
+            (998_560, 15_309, -4.730, -309.0),
+            (988_006, 15_076, -0.015, -1.0), // 0xFFFF = -1 mA rounding edge
+            (1_033_684, 15_982, -13.713, -858.0),
+        ];
+        for (raw_rate, voltage_mv, expected_w, expected_ma) in cases {
+            let status = BATTERY_STATUS {
+                Capacity: 35_235,
+                Voltage: voltage_mv,
+                Rate: raw_rate,
+                PowerState: BATTERY_POWER_ON_LINE | BATTERY_CHARGING,
+            };
+            let pack = decode(&info, Some(&status));
+            assert_eq!(pack.power_source, Some(PowerSource::Ac));
+            assert_eq!(pack.charging, Some(false));
+            assert_eq!(pack.discharging, Some(true));
+            let power_w = pack.power_w.expect("power_w");
+            let current_ma = pack.current_ma.expect("current_ma");
+            assert!(
+                (power_w - expected_w).abs() < 0.002,
+                "raw={raw_rate} mv={voltage_mv}: got {power_w} W, expected {expected_w} W"
+            );
+            assert!(
+                (current_ma - expected_ma).abs() < 0.5,
+                "raw={raw_rate} mv={voltage_mv}: got {current_ma} mA, expected {expected_ma} mA"
+            );
+        }
+    }
+
+    #[test]
+    fn normal_charge_discharge_and_low_voltage_are_not_unwrapped() {
+        let info = BATTERY_INFORMATION {
+            DesignedCapacity: 87_395,
+            FullChargedCapacity: 71_071,
+            ..Default::default()
+        };
+        let charging = decode(
+            &info,
+            Some(&BATTERY_STATUS {
+                Capacity: 35_851,
+                Voltage: 15_777,
+                Rate: 47_725,
+                PowerState: BATTERY_POWER_ON_LINE | BATTERY_CHARGING,
+            }),
+        );
+        assert_eq!(charging.power_w, Some(47.725));
+        assert_eq!(charging.charging, Some(true));
+        assert_eq!(charging.discharging, Some(false));
+
+        let heavy_dc = decode(
+            &info,
+            Some(&BATTERY_STATUS {
+                Capacity: 35_851,
+                Voltage: 15_000,
+                Rate: -120_000,
+                PowerState: BATTERY_DISCHARGING,
+            }),
+        );
+        assert_eq!(heavy_dc.power_w, Some(-120.0));
+        assert_eq!(heavy_dc.charging, Some(false));
+        assert_eq!(heavy_dc.discharging, Some(true));
+
+        // Guard against implausibly low voltage (< 2.5 V) falsely triggering unwrap.
+        let ac_charging = BATTERY_POWER_ON_LINE | BATTERY_CHARGING;
+        assert_eq!(normalize_milliwatts(50, Some(1), ac_charging), (50, false));
+        assert_eq!(
+            normalize_milliwatts(-973_378, Some(15_012), ac_charging),
+            (-973_378, false)
+        );
+        assert_eq!(
+            normalize_milliwatts(973_378, None, ac_charging),
+            (973_378, false)
+        );
+        for flags in [
+            0,
+            BATTERY_CHARGING,
+            BATTERY_POWER_ON_LINE,
+            BATTERY_DISCHARGING,
+            ac_charging | BATTERY_DISCHARGING,
+        ] {
+            assert_eq!(
+                normalize_milliwatts(973_378, Some(15_012), flags),
+                (973_378, false)
+            );
+        }
     }
 }

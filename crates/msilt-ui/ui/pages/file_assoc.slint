@@ -1,0 +1,358 @@
+// Page 7: Default applications and live association protection.
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AppState } from "../state.slint";
+import { Icon } from "../icons.slint";
+import { SettingsGroup } from "../components/settings_group.slint";
+import { SettingsCard } from "../components/settings_card.slint";
+import { SettingsExpander } from "../components/settings_expander.slint";
+import { FluentButton } from "../components/fluent_button.slint";
+import { FluentToggle } from "../components/fluent_toggle.slint";
+import { FluentSegmentBar } from "../components/fluent_segment.slint";
+import { Chip, NoteRow } from "../components/primitives.slint";
+
+// The fixed-width picker footer needs micro typography to keep its labels intact.
+component AssocFooterButton inherits FluentButton {
+    in property <string> label;
+    in property <string> footer-glyph: "";
+    compact: true;
+    accessible-label: root.label;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: center;
+        if root.footer-glyph != "" : VerticalLayout {
+            alignment: center;
+            Icon { glyph: root.footer-glyph; size: 14px; tint: root.enabled ? Theme.text-2 : Theme.text-disabled; }
+        }
+        Text {
+            text: root.label;
+            color: root.enabled ? Theme.text : Theme.text-disabled;
+            font-size: Theme.font-micro;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component FileAssocPage inherits Rectangle {
+    property <bool> wide: root.width >= 900px;
+    property <bool> events-expanded: false;
+    background: transparent;
+
+    VerticalLayout {
+        alignment: start;
+        spacing: Theme.gap-group;
+        SettingsGroup {
+            title: "实时防篡改守护";
+            Rectangle {
+                background: Theme.card;
+                border-radius: Theme.radius-card;
+                border-width: 1px;
+                border-color: Theme.card-stroke;
+                min-height: AppState.assoc-suspect-count > 0 ? 78px : 60px;
+                HorizontalLayout {
+                    padding: 16px;
+                    spacing: 14px;
+                    VerticalLayout { width: 20px; alignment: center; Icon { glyph: "shield"; size: 20px; } }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 6px;
+                        Text {
+                            text: AppState.assoc-loaded ? "已锁定 " + AppState.assoc-locked-count + " 项 · 已拦截 " + AppState.assoc-blocked-total + " 次" : "正在读取文件关联…";
+                            font-size: Theme.font-card-title;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+                        if AppState.assoc-suspect-count > 0 : HorizontalLayout {
+                            Chip {
+                                text: "发现 " + AppState.assoc-suspect-count + " 项易劫持关联";
+                                level: 1;
+                            }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                        }
+                    }
+                    VerticalLayout { width: 56px; alignment: center; Text { text: "实时守护"; color: Theme.text-2; font-size: Theme.font-caption; } }
+                    VerticalLayout {
+                        width: 40px;
+                        alignment: center;
+                        FluentToggle {
+                            checked: AppState.assoc-guard-enabled;
+                            enabled: AppState.assoc-interactive;
+                            accessible-label: "实时守护";
+                            toggled => { AppState.command(111, AppState.assoc-guard-enabled ? 0 : 1, 0); }
+                        }
+                    }
+                    VerticalLayout {
+                        width: 76px;
+                        alignment: center;
+                        FluentButton {
+                            text: "刷新"; width: 76px; compact: true;
+                            enabled: AppState.interactive && !AppState.assoc-busy;
+                            clicked => { AppState.command(110, 0, 0); }
+                        }
+                    }
+                }
+            }
+            SettingsCard {
+                glyph: "lock";
+                title: "注册表 ACL 写锁增强";
+                subtitle: "阻止普通权限进程改写或删除已锁定的文件关联键";
+                card-height: 60px;
+                FluentToggle {
+                    checked: AppState.assoc-acl-enabled;
+                    enabled: AppState.assoc-interactive;
+                    accessible-label: "注册表 ACL 写锁增强";
+                    toggled => { AppState.command(112, AppState.assoc-acl-enabled ? 0 : 1, 0); }
+                }
+            }
+            Rectangle {
+                background: Theme.card;
+                border-radius: Theme.radius-card;
+                border-width: 1px;
+                border-color: Theme.card-stroke;
+                min-height: root.wide ? 60px : 92px;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Chip { text: AppState.assoc-hash-version >= 1 ? "Win11 UserChoiceLatest" : "经典 UserChoice"; }
+                        if AppState.assoc-ucpd-active : Chip { text: "UCPD 活动"; }
+                        if AppState.assoc-has-snapshot : Chip { text: "快照 " + AppState.assoc-snapshot-count + " 项"; }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        if root.wide : HorizontalLayout {
+                            spacing: 8px;
+                            FluentButton { text: "立即巡检"; width: 84px; compact: true; enabled: AppState.assoc-interactive; clicked => { AppState.command(113, 0, 0); } }
+                            FluentButton { text: "保存快照"; width: 84px; compact: true; enabled: AppState.assoc-interactive; clicked => { AppState.command(114, 0, 0); } }
+                            FluentButton { text: "恢复快照"; width: 84px; compact: true; enabled: AppState.assoc-interactive && AppState.assoc-has-snapshot; clicked => { AppState.command(115, 0, 0); } }
+                            FluentButton { text: AppState.assoc-all-locked ? "全部解锁" : "全部锁定"; width: 84px; compact: true; variant: AppState.assoc-all-locked ? 0 : 1; enabled: AppState.assoc-interactive; clicked => { AppState.command(116, AppState.assoc-all-locked ? 0 : 1, 0); } }
+                        }
+                    }
+                    if !root.wide : HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        FluentButton { text: "立即巡检"; width: 84px; compact: true; enabled: AppState.assoc-interactive; clicked => { AppState.command(113, 0, 0); } }
+                        FluentButton { text: "保存快照"; width: 84px; compact: true; enabled: AppState.assoc-interactive; clicked => { AppState.command(114, 0, 0); } }
+                        FluentButton { text: "恢复快照"; width: 84px; compact: true; enabled: AppState.assoc-interactive && AppState.assoc-has-snapshot; clicked => { AppState.command(115, 0, 0); } }
+                        FluentButton { text: AppState.assoc-all-locked ? "全部解锁" : "全部锁定"; width: 84px; compact: true; variant: AppState.assoc-all-locked ? 0 : 1; enabled: AppState.assoc-interactive; clicked => { AppState.command(116, AppState.assoc-all-locked ? 0 : 1, 0); } }
+                    }
+                }
+            }
+        }
+        SettingsGroup {
+            title: "默认打开方式";
+            hint: AppState.assoc-rows.length + " 项";
+            VerticalLayout {
+                spacing: 8px;
+                FluentSegmentBar {
+                    labels: ["全部", "图片", "文档", "文本", "视频", "音频", "压缩", "自定义"];
+                    values: [0, 1, 2, 3, 4, 5, 6, 7];
+                    current: AppState.assoc-category;
+                    picked(value) => { AppState.command(117, value, 0); }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    if AppState.assoc-category >= 1 && AppState.assoc-category <= 6 : HorizontalLayout {
+                        spacing: 8px;
+                        FluentButton { text: "锁定本组"; width: 84px; compact: true; enabled: AppState.assoc-interactive; clicked => { AppState.command(118, 1, 0); } }
+                        FluentButton { text: "解锁本组"; width: 84px; compact: true; enabled: AppState.assoc-interactive; clicked => { AppState.command(118, 0, 0); } }
+                        FluentButton { text: "整组选程序…"; width: 104px; compact: true; enabled: AppState.assoc-interactive; clicked => { AppState.command(119, 0, 0); } }
+                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    if AppState.assoc-category == 0 || AppState.assoc-category == 7 : HorizontalLayout {
+                        spacing: 8px;
+                        extension := LineEdit {
+                            width: 140px;
+                            placeholder-text: "输入扩展名如 .psd";
+                            enabled: AppState.assoc-interactive;
+                            accepted => { AppState.command-text(122, self.text); }
+                        }
+                        FluentButton {
+                            text: "添加"; width: 68px; compact: true;
+                            enabled: AppState.assoc-interactive && extension.text != "";
+                            clicked => { AppState.command-text(122, extension.text); extension.text = ""; }
+                        }
+                    }
+                }
+                if AppState.assoc-loaded && AppState.assoc-rows.length == 0 : NoteRow { text: "此分类暂无关联，添加扩展名后即可管理"; level: 0; }
+                for row in AppState.assoc-rows : Rectangle {
+                    background: Theme.card;
+                    border-radius: Theme.radius-card;
+                    border-width: 1px;
+                    border-color: Theme.card-stroke;
+                    VerticalLayout {
+                        spacing: 0px;
+                        Rectangle {
+                            min-height: 54px;
+                            background: transparent;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 62px; height: 28px;
+                                        border-radius: Theme.radius-sm;
+                                        background: Theme.card-secondary;
+                                        Text {
+                                            text: row.badge;
+                                            font-family: Theme.font-mono;
+                                            font-size: Theme.font-caption;
+                                            font-weight: 600;
+                                            color: Theme.text-2;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: row.app-name;
+                                            font-size: Theme.font-body;
+                                            color: Theme.text;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                        }
+                                        if row.drifted : Chip { text: "已偏移"; level: 2; }
+                                        if !row.drifted && row.hijack-suspect : Chip { text: row.suspect-vendor != "" ? row.suspect-vendor : "易劫持"; level: 1; }
+                                        if !row.drifted && !row.hijack-suspect && row.ucpd-protected : Chip { text: "系统保护"; }
+                                        if !row.drifted && !row.hijack-suspect && !row.ucpd-protected && row.locked : Chip { text: row.acl-locked ? "守护+写锁" : "守护中"; level: 3; }
+                                    }
+                                    Text {
+                                        text: row.prog-id != "" ? row.prog-id : "未显式指定（使用系统默认）";
+                                        font-size: Theme.font-micro;
+                                        color: Theme.text-3;
+                                        overflow: elide;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Rectangle {
+                                            width: 32px; height: 28px; background: transparent;
+                                            if row.custom-ext : FluentButton {
+                                                glyph: "trash"; width: 32px; compact: true; variant: 2;
+                                                accessible-label: "删除 " + row.ext;
+                                                enabled: AppState.assoc-interactive;
+                                                clicked => { AppState.command-text(123, row.ext); }
+                                            }
+                                        }
+                                        FluentButton {
+                                            text: AppState.assoc-expanded-ext == row.ext ? "收起" : "更改";
+                                            width: 72px; compact: true;
+                                            variant: AppState.assoc-expanded-ext == row.ext ? 1 : 0;
+                                            enabled: AppState.interactive && !AppState.assoc-busy;
+                                            clicked => { AppState.command-text(120, row.ext); }
+                                        }
+                                        FluentButton {
+                                            text: row.ucpd-protected ? (row.locked ? "监控中" : "监控") : (row.locked ? "已锁" : "锁定");
+                                            width: 76px; compact: true;
+                                            variant: 0;
+                                            enabled: AppState.assoc-interactive;
+                                            clicked => { AppState.command-text(121, row.ext); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if AppState.assoc-expanded-ext == row.ext : Rectangle {
+                            background: Theme.card-secondary;
+                            VerticalLayout {
+                                spacing: 0px;
+                                Rectangle { height: 1px; background: Theme.divider; }
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    if AppState.assoc-candidates-loading : Text { text: "正在读取系统已注册程序…"; color: Theme.text-3; font-size: Theme.font-caption; }
+                                    if !AppState.assoc-candidates-loading && AppState.assoc-candidates.length == 0 : NoteRow { text: "暂无已注册程序，可浏览其他程序或打开系统设置"; level: 0; }
+                                    for c in AppState.assoc-candidates : Rectangle {
+                                        height: 40px;
+                                        border-radius: Theme.radius;
+                                        background: candidate-ta.has-hover ? Theme.card-hover : transparent;
+                                        candidate-ta := TouchArea {
+                                            enabled: AppState.assoc-interactive && !(c.is-current && row.locked && !row.ucpd-protected);
+                                            mouse-cursor: pointer;
+                                            clicked => { AppState.assoc-select(row.ext, c.prog-id); }
+                                        }
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 4px;
+                                            spacing: 8px;
+                                            Text { text: c.app-name; color: Theme.text; font-size: Theme.font-body; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                if c.is-current : Chip { text: "当前"; level: 3; }
+                                                if !c.is-current && c.hijack-suspect : Chip { text: "易劫持"; level: 1; }
+                                                if !c.is-current && !c.hijack-suspect && c.is-custom : Chip { text: "自定义"; }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                FluentButton {
+                                                    text: row.ucpd-protected ? "系统设置" : (c.is-current && row.locked ? "当前默认" : "选择并锁定");
+                                                    width: 92px; compact: true;
+                                                    enabled: AppState.assoc-interactive && !(c.is-current && row.locked && !row.ucpd-protected);
+                                                    clicked => { AppState.assoc-select(row.ext, c.prog-id); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        AssocFooterButton { label: "浏览其他程序 (.exe)…"; width: 136px; enabled: AppState.assoc-interactive; clicked => { AppState.command-text(124, row.ext); } }
+                                        AssocFooterButton { label: "在系统设置中打开"; footer-glyph: "external"; width: 132px; clicked => { AppState.command(125, 0, 0); } }
+                                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                                    }
+                                    if row.ucpd-protected : NoteRow {
+                                        text: "Windows UCPD 保护 " + row.ext + " 写入，请在系统设置中更改；MSI-Toolkit 持续监控关联变化。";
+                                        level: 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        SettingsExpander {
+            glyph: "restore";
+            title: "防篡改拦截记录";
+            summary: AppState.assoc-events.length + " 条";
+            expanded <=> root.events-expanded;
+            body-height: AppState.assoc-events.length > 0 ? 64px + AppState.assoc-events.length * 44px : 44px;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 6px;
+                alignment: start;
+                if AppState.assoc-events.length > 0 : HorizontalLayout {
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    FluentButton { text: "清空记录"; width: 84px; compact: true; enabled: AppState.assoc-interactive; clicked => { AppState.command(126, 0, 0); } }
+                }
+                if AppState.assoc-events.length == 0 : NoteRow { text: "暂无拦截记录"; level: 0; }
+                for e in AppState.assoc-events : HorizontalLayout {
+                    height: 38px;
+                    spacing: 12px;
+                    Text { text: e.time; color: Theme.text-3; font-size: Theme.font-micro; font-family: Theme.font-mono; width: 56px; vertical-alignment: center; }
+                    Text { text: e.ext; color: Theme.text-2; font-size: Theme.font-caption; font-family: Theme.font-mono; width: 52px; vertical-alignment: center; overflow: elide; }
+                    Text { text: e.tampered-name + " → " + e.expected-name; color: Theme.text-2; font-size: Theme.font-caption; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                    VerticalLayout { alignment: center; Chip { text: e.restored ? "已恢复" : "需手动处理"; level: e.restored ? 3 : 1; } }
+                }
+            }
+        }
+    }
+}
+

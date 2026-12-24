@@ -25,11 +25,52 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 Write-Host '[1/3] Stopping MSI-Toolkit...' -ForegroundColor Cyan
+$assocCli = Join-Path $env:ProgramFiles 'MSI-Toolkit\msilt-cli.exe'
+if ((Test-Path -LiteralPath $assocCli -PathType Leaf) -and (Get-Process -Name 'msilt-daemon' -ErrorAction SilentlyContinue)) {
+    # The live backend refreshes timestamp-bound hashes when removing the pinned ACLs.
+    try { & $assocCli assoc guard off *> $null } catch { Write-Verbose $_.Exception.Message }
+}
 Get-Process -Name 'msilt-ui', 'msilt-daemon' -ErrorAction SilentlyContinue | ForEach-Object {
     $_.CloseMainWindow() | Out-Null
 }
 Start-Sleep -Milliseconds 700
 Get-Process -Name 'msilt-ui', 'msilt-daemon' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+# Preserve Windows' SetValue-only deny and every allow/inherited ACE.
+$assocUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$assocBasePath = 'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts'
+$assocBase = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($assocBasePath)
+if ($null -ne $assocBase) {
+    try {
+        foreach ($assocExt in $assocBase.GetSubKeyNames()) {
+            foreach ($assocSuffix in @('UserChoice', 'UserChoiceLatest', 'UserChoiceLatest\ProgId')) {
+                $assocKey = $null
+                try {
+                    $assocPath = $assocBasePath + '\' + $assocExt + '\' + $assocSuffix
+                    $assocRights = [Security.AccessControl.RegistryRights]::ReadPermissions -bor [Security.AccessControl.RegistryRights]::ChangePermissions
+                    $assocKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($assocPath, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $assocRights)
+                    if ($null -eq $assocKey) { continue }
+                    $assocAcl = $assocKey.GetAccessControl([Security.AccessControl.AccessControlSections]::Access)
+                    $assocChanged = $false
+                    foreach ($assocRule in $assocAcl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])) {
+                        if ($assocRule.IdentityReference -eq $assocUserSid -and
+                            $assocRule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Deny -and
+                            -not $assocRule.IsInherited -and
+                            ($assocRule.RegistryRights -band [Security.AccessControl.RegistryRights]::Delete) -ne 0) {
+                            $assocAcl.RemoveAccessRuleSpecific($assocRule)
+                            $assocChanged = $true
+                        }
+                    }
+                    if ($assocChanged) { $assocKey.SetAccessControl($assocAcl) }
+                } catch {
+                    Write-Warning ('Could not unlock file association {0}: {1}' -f $assocPath, $_.Exception.Message)
+                } finally {
+                    if ($null -ne $assocKey) { $assocKey.Dispose() }
+                }
+            }
+        }
+    } finally { $assocBase.Dispose() }
+}
 
 Write-Host '[2/3] Removing startup task, shortcuts & Windows Apps entry...' -ForegroundColor Cyan
 Unregister-ScheduledTask -TaskPath '\MSI-Toolkit\' -TaskName 'Daemon' -Confirm:$false -ErrorAction SilentlyContinue

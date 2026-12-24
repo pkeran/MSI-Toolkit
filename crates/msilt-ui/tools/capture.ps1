@@ -2,6 +2,7 @@ param(
     [string]$Exe = "target\debug\msilt-ui.exe",
     [string]$Out = "$env:TEMP\msilt-ui-shot.png",
     [string]$AppArgs = "--demo",
+    [ValidateRange(0, 8)][int]$Page = 7,
     [int]$WaitMs = 3500
 )
 
@@ -22,7 +23,7 @@ public class Win32Rect {
 }
 "@
 
-$p = Start-Process -FilePath $Exe -ArgumentList $AppArgs -PassThru
+$p = Start-Process -FilePath $Exe -ArgumentList ($AppArgs + " --page $Page") -WindowStyle Hidden -PassThru
 Start-Sleep -Milliseconds $WaitMs
 $p.Refresh()
 if ($p.HasExited) {

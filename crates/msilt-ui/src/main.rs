@@ -34,6 +34,7 @@ use msilt_core::{
     OemPackageId, OemScope, StartupStatus, SystemSnapshot, TelemetrySample, FAN_POINT_COUNT,
     KEYBOARD_ZONE_COUNT,
 };
+use msilt_core::{FileAssocAction, FileAssocCandidate, FileAssocCategory, FileAssocEntry, FileAssocState};
 use slint::{Color, SharedString, Timer, TimerMode};
 
 slint::include_modules!();
@@ -106,6 +107,23 @@ mod cmd {
     pub const UPDATE_AUTO_CHECK: i32 = 99;
     pub const OPEN_CONFIG_DIR: i32 = 102;
     pub const LAUNCH_UNINSTALL: i32 = 103;
+    pub const ASSOC_REFRESH: i32 = 110;
+    pub const ASSOC_GUARD: i32 = 111;
+    pub const ASSOC_ACL: i32 = 112;
+    pub const ASSOC_ENFORCE: i32 = 113;
+    pub const ASSOC_SAVE: i32 = 114;
+    pub const ASSOC_RESTORE: i32 = 115;
+    pub const ASSOC_LOCK_ALL: i32 = 116;
+    pub const ASSOC_CATEGORY: i32 = 117;
+    pub const ASSOC_LOCK_GROUP: i32 = 118;
+    pub const ASSOC_BIND_GROUP: i32 = 119;
+    pub const ASSOC_EXPAND: i32 = 120;
+    pub const ASSOC_LOCK: i32 = 121;
+    pub const ASSOC_ADD: i32 = 122;
+    pub const ASSOC_REMOVE: i32 = 123;
+    pub const ASSOC_BROWSE: i32 = 124;
+    pub const ASSOC_SETTINGS: i32 = 125;
+    pub const ASSOC_CLEAR: i32 = 126;
 }
 
 const TOAST_TTL_SHORT: Duration = Duration::from_millis(2_600);
@@ -171,6 +189,12 @@ struct App {
     auto_start_tried: bool,
     connecting: bool,
     headless: bool,
+    file_assoc: Option<FileAssocState>,
+    assoc_snapshot: Vec<FileAssocEntry>,
+    assoc_candidates: Vec<FileAssocCandidate>,
+    assoc_state_pending: Option<u64>,
+    assoc_action_pending: Option<u64>,
+    assoc_candidate_pending: Option<(u64, String)>,
 }
 
 thread_local! {
@@ -205,6 +229,189 @@ fn curves_from(snapshot: &SystemSnapshot) -> [CurveEditor; 2] {
 }
 
 impl App {
+
+    fn push_file_assoc(&self) {
+        let Some(ui) = self.ui.upgrade() else { return; };
+        let state = ui.global::<AppState>();
+        state.set_assoc_loaded(self.file_assoc.is_some());
+        state.set_assoc_busy(self.assoc_action_pending.is_some() || self.assoc_state_pending.is_some());
+        state.set_assoc_candidates_loading(self.assoc_candidate_pending.is_some());
+        if let Some(assoc) = self.file_assoc.as_ref() {
+            view::apply_file_assoc(&state, assoc);
+            let ext = state.get_assoc_expanded_ext();
+            let mut candidates = self.assoc_candidates.clone();
+            if let Some(entry) = assoc.entries.iter().find(|entry| entry.ext == ext.as_str()) {
+                for candidate in &mut candidates { candidate.is_current = candidate.prog_id == entry.current_prog_id; }
+                if !entry.current_prog_id.is_empty() && !candidates.iter().any(|candidate| candidate.is_current)
+                    && self.assoc_candidate_pending.is_none() && !ext.is_empty() {
+                    candidates.insert(0, FileAssocCandidate {
+                        prog_id: entry.current_prog_id.clone(), app_name: entry.current_app_name.clone(), executable: entry.current_exe.clone(),
+                        is_current: true, is_custom: !entry.current_exe.is_empty(), hijack_suspect: entry.hijack_suspect, suspect_vendor: entry.suspect_vendor.clone(),
+                    });
+                }
+            }
+            view::apply_file_assoc_candidates(&state, &candidates);
+        }
+    }
+
+    fn request_file_assoc(&mut self) {
+        if self.demo || !self.connected || self.assoc_state_pending.is_some() || self.assoc_action_pending.is_some() { return; }
+        if let Some(ipc) = self.ipc.as_ref() {
+            match ipc.send(IpcCommand::GetFileAssocState {}) {
+                Ok(id) => self.assoc_state_pending = Some(id),
+                Err(error) => self.on_disconnect(error.to_string()),
+            }
+        }
+    }
+
+    fn can_manage_file_assoc(&self) -> bool {
+        self.file_assoc.is_some() && (self.demo || self.connected) && !self.endpoint.diagnostic
+            && self.assoc_action_pending.is_none() && self.assoc_state_pending.is_none()
+    }
+
+    fn manage_file_assoc(&mut self, action: FileAssocAction) {
+        if !self.can_manage_file_assoc() { return; }
+        if self.demo {
+            if let Some(state) = self.file_assoc.as_mut() {
+                match demo::apply_file_assoc_action(state, &mut self.assoc_snapshot, action) {
+                    Ok(()) => self.transient(3, "默认应用保护", "设置已更新".into()),
+                    Err(error) => self.transient(1, "操作未生效", error),
+                }
+            }
+        } else if let Some(ipc) = self.ipc.as_ref() {
+            match ipc.send(IpcCommand::ManageFileAssoc { action }) {
+                Ok(id) => self.assoc_action_pending = Some(id),
+                Err(error) => self.on_disconnect(error.to_string()),
+            }
+        }
+        self.push_file_assoc();
+    }
+
+    fn on_file_assoc_command(&mut self, kind: i32, value: i32) {
+        if kind == cmd::ASSOC_REFRESH { self.request_file_assoc(); return; }
+        if kind == cmd::ASSOC_SETTINGS { self.open_assoc_settings(); return; }
+        if kind == cmd::ASSOC_CATEGORY {
+            if let Some(ui) = self.ui.upgrade() {
+                let state = ui.global::<AppState>();
+                state.set_assoc_category(value.clamp(0, 7));
+                state.set_assoc_expanded_ext("".into());
+            }
+            self.assoc_candidates.clear();
+            self.assoc_candidate_pending = None;
+            return;
+        }
+        if !self.can_manage_file_assoc() { return; }
+        let Some(assoc) = self.file_assoc.as_ref() else { return; };
+        let action = match kind {
+            cmd::ASSOC_GUARD => FileAssocAction::SetGuardConfig { enabled: value != 0, acl_lock: assoc.acl_lock_enabled },
+            cmd::ASSOC_ACL => FileAssocAction::SetGuardConfig { enabled: assoc.guard_enabled, acl_lock: value != 0 },
+            cmd::ASSOC_ENFORCE => FileAssocAction::EnforceNow {},
+            cmd::ASSOC_SAVE => FileAssocAction::SaveSnapshot {},
+            cmd::ASSOC_RESTORE => FileAssocAction::RestoreSnapshot {},
+            cmd::ASSOC_LOCK_ALL => FileAssocAction::LockAll { locked: value != 0 },
+            cmd::ASSOC_LOCK_GROUP => {
+                let Some(category) = self.assoc_category() else { return; };
+                FileAssocAction::LockAllCategory { category, locked: value != 0 }
+            }
+            cmd::ASSOC_BIND_GROUP => {
+                let Some(category) = self.assoc_category() else { return; };
+                let Some(exe_path) = self.pick_assoc_executable() else { return; };
+                FileAssocAction::ApplyCategoryCustomExe { category, exe_path, display_name: None, lock: true }
+            }
+            cmd::ASSOC_CLEAR => FileAssocAction::ClearEvents {},
+            _ => return,
+        };
+        self.manage_file_assoc(action);
+    }
+
+    fn assoc_category(&self) -> Option<FileAssocCategory> {
+        let ui = self.ui.upgrade()?;
+        let category = FileAssocCategory::from_index(ui.global::<AppState>().get_assoc_category())?;
+        (category != FileAssocCategory::Custom).then_some(category)
+    }
+
+    fn pick_assoc_executable(&mut self) -> Option<String> {
+        if self.headless { return None; }
+        let owner = self.ui.upgrade().and_then(|ui| dwm::hwnd_of(ui.window()));
+        let path = dwm::pick_executable_file(owner)?;
+        if !msilt_core::is_valid_exe_path(&path) {
+            self.transient(1, "请选择应用程序", "选择有效的本地 .exe 文件".into());
+            return None;
+        }
+        Some(path)
+    }
+
+    fn open_assoc_settings(&mut self) {
+        if self.demo { self.transient(4, "演示模式", "实际使用时将在 Windows 默认应用设置中更改".into()); }
+        else if !self.headless { dwm::open_default_apps_settings(); }
+    }
+
+    fn expand_file_assoc(&mut self, ext: &str) {
+        let Some(ui) = self.ui.upgrade() else { return; };
+        let state = ui.global::<AppState>();
+        if !self.file_assoc.as_ref().is_some_and(|assoc| assoc.entries.iter().any(|entry| entry.ext == ext)) { return; }
+        let close = state.get_assoc_expanded_ext().as_str() == ext;
+        state.set_assoc_expanded_ext(if close { "".into() } else { ext.into() });
+        self.assoc_candidates.clear();
+        self.assoc_candidate_pending = None;
+        if close { return; }
+        if self.demo { self.assoc_candidates = demo::file_assoc_candidates(ext); }
+        else if let Some(ipc) = self.ipc.as_ref() {
+            match ipc.send(IpcCommand::GetFileAssocCandidates { ext: ext.into() }) {
+                Ok(id) => self.assoc_candidate_pending = Some((id, ext.into())),
+                Err(error) => self.on_disconnect(error.to_string()),
+            }
+        }
+    }
+
+    fn on_file_assoc_text(&mut self, kind: i32, value: &str) {
+        if kind == cmd::ASSOC_EXPAND { self.expand_file_assoc(value); return; }
+        if !self.can_manage_file_assoc() { return; }
+        let action = match kind {
+            cmd::ASSOC_ADD => {
+                let Some(ext) = msilt_core::normalize_extension(value) else {
+                    self.transient(1, "扩展名无效", "请输入扩展名，例如 .psd".into()); return;
+                };
+                if self.file_assoc.as_ref().is_some_and(|assoc| assoc.entries.iter().any(|entry| entry.ext == ext)) {
+                    self.transient(1, "扩展名已存在", ext); return;
+                }
+                FileAssocAction::AddExtension { ext, category: FileAssocCategory::Custom }
+            }
+            cmd::ASSOC_LOCK => {
+                let Some(entry) = self.file_assoc.as_ref().and_then(|assoc| assoc.entries.iter().find(|entry| entry.ext == value)) else { return; };
+                FileAssocAction::SetLock { ext: value.into(), locked: !entry.locked }
+            }
+            cmd::ASSOC_REMOVE => {
+                if !self.file_assoc.as_ref().is_some_and(|assoc| assoc.entries.iter().any(|entry| entry.ext == value && entry.custom_ext)) { return; }
+                if let Some(ui) = self.ui.upgrade() {
+                    if ui.global::<AppState>().get_assoc_expanded_ext().as_str() == value {
+                        ui.global::<AppState>().set_assoc_expanded_ext("".into());
+                        self.assoc_candidates.clear(); self.assoc_candidate_pending = None;
+                    }
+                }
+                FileAssocAction::RemoveExtension { ext: value.into() }
+            }
+            cmd::ASSOC_BROWSE => {
+                let Some(entry) = self.file_assoc.as_ref().and_then(|assoc| assoc.entries.iter().find(|entry| entry.ext == value)) else { return; };
+                if entry.ucpd_protected { self.open_assoc_settings(); return; }
+                let Some(exe_path) = self.pick_assoc_executable() else { return; };
+                FileAssocAction::SetCustomExe { ext: value.into(), exe_path, display_name: None, lock: true }
+            }
+            _ => return,
+        };
+        self.manage_file_assoc(action);
+    }
+
+    fn select_file_assoc(&mut self, ext: &str, prog_id: &str) {
+        if !self.can_manage_file_assoc() { return; }
+        let Some(ui) = self.ui.upgrade() else { return; };
+        if ui.global::<AppState>().get_assoc_expanded_ext().as_str() != ext { return; }
+        let Some(entry) = self.file_assoc.as_ref().and_then(|assoc| assoc.entries.iter().find(|entry| entry.ext == ext)) else { return; };
+        if entry.ucpd_protected { self.open_assoc_settings(); return; }
+        if !self.assoc_candidates.iter().any(|candidate| candidate.prog_id == prog_id) && entry.current_prog_id != prog_id { return; }
+        self.manage_file_assoc(FileAssocAction::SetDefault { ext: ext.into(), prog_id: prog_id.into(), lock: true });
+    }
+
     fn push_toast(&self) {
         let Some(ui) = self.ui.upgrade() else {
             return;
@@ -245,6 +452,7 @@ impl App {
         }
         view::apply_system_tools(&state, &self.startup, &self.oem);
         view::apply_automation_rules(&state, &self.auto_rules, &self.auto_summary);
+        self.push_file_assoc();
         state.set_oem_busy(self.oem_busy);
         state.set_dark(self.dark);
         if let Some((_, config)) = self.config {
@@ -321,7 +529,7 @@ impl App {
         state.set_app_installed(if self.demo { true } else { self.app_installed });
         state.set_diagnostic(self.endpoint.diagnostic);
         state.set_render_backend("纯 CPU 软件渲染".into());
-        if state.get_page() == 7 {
+        if state.get_page() == 8 {
             state.set_session_seconds(self.started.elapsed().as_secs().min(i32::MAX as u64) as i32);
             state.set_private_kib(dwm::private_kib().map_or(-1, |kib| kib as i32));
         }
@@ -494,6 +702,11 @@ impl App {
         self.oem_busy = false;
         self.config = None;
         self.ipc = None;
+        self.file_assoc = None;
+        self.assoc_state_pending = None;
+        self.assoc_action_pending = None;
+        self.assoc_candidate_pending = None;
+        self.assoc_candidates.clear();
         self.transient(2, "后台服务已断开", reason);
     }
 
@@ -585,9 +798,14 @@ impl App {
     }
 
     fn on_command(&mut self, kind: i32, a: i32, b: i32) {
+        if (cmd::ASSOC_REFRESH..=cmd::ASSOC_CLEAR).contains(&kind) {
+            self.on_file_assoc_command(kind, a);
+            self.push_file_assoc();
+            return;
+        }
         match kind {
             cmd::PAGE => {
-                let target = a.clamp(0, 7);
+                let target = a.clamp(0, 8);
                 if let Some(ui) = self.ui.upgrade() {
                     let state = ui.global::<AppState>();
                     state.set_help_topic(0);
@@ -596,11 +814,12 @@ impl App {
                         view::apply_history_paths(&state, &self.history);
                     } else if target == 6 {
                         view::apply_history(&state, &self.history);
-                    } else if target == 7 {
+                    } else if target == 8 {
                         self.push_system_metrics();
                     }
                 }
                 self.sync_subscriptions();
+                if target == 7 && self.file_assoc.is_none() { self.request_file_assoc(); }
                 return;
             }
             cmd::NAV_TOGGLE => {
@@ -1137,7 +1356,7 @@ impl App {
                     self.transient(4, "正在重新检测硬件", "正在向后台请求重新读取硬件接口…".into());
                     self.send_simple(IpcCommand::GetSnapshot {});
                 } else if let Some(ui) = self.ui.upgrade() {
-                    ui.global::<AppState>().set_page(7);
+                    ui.global::<AppState>().set_page(8);
                     self.push_system_metrics();
                     self.sync_subscriptions();
                 }
@@ -1171,7 +1390,7 @@ impl App {
                     self.transient(4, "正在重新检测硬件", "正在向后台请求重新读取硬件接口…".into());
                     self.send_simple(IpcCommand::GetSnapshot {});
                 } else if let Some(ui) = self.ui.upgrade() {
-                    ui.global::<AppState>().set_page(7);
+                    ui.global::<AppState>().set_page(8);
                     self.push_system_metrics();
                     self.sync_subscriptions();
                 }
@@ -1340,6 +1559,11 @@ impl App {
     }
 
     fn on_command_text(&mut self, kind: i32, value: SharedString) {
+        if (cmd::ASSOC_EXPAND..=cmd::ASSOC_BROWSE).contains(&kind) {
+            self.on_file_assoc_text(kind, value.as_str());
+            self.push_file_assoc();
+            return;
+        }
         if kind == cmd::COLOR {
             let profile = value.to_string();
             if profile == "—" || profile.is_empty() {
@@ -1396,6 +1620,13 @@ impl App {
     }
 
     fn on_response(&mut self, id: u64, reply: IpcResult) {
+        let assoc_action_completed = self.assoc_action_pending == Some(id);
+        if assoc_action_completed { self.assoc_action_pending = None; }
+        if self.assoc_state_pending == Some(id) { self.assoc_state_pending = None; }
+        if matches!(&reply, IpcResult::Error { .. })
+            && self.assoc_candidate_pending.as_ref().is_some_and(|(pending, _)| *pending == id) {
+            self.assoc_candidate_pending = None;
+        }
         let completed_change = if self.pending_control.as_ref().is_some_and(|(pending, _)| *pending == id) {
             self.pending_control.take().map(|(_, change)| change)
         } else {
@@ -1433,6 +1664,7 @@ impl App {
                         let _ = ipc.send(IpcCommand::GetSystemTools {});
                         let _ = ipc.send(IpcCommand::GetAutomationRules {});
                     }
+                    if self.file_assoc.is_none() { self.request_file_assoc(); }
                 }
                 IpcReply::Subscriptions { snapshot, topics } => {
                     if !self.subscriptions.acknowledge(topics) {
@@ -1595,6 +1827,20 @@ impl App {
                 IpcReply::OsdShown {} => {
                     self.transient(3, "悬浮提示已显示", "已在屏幕右下角预览效果。".into());
                 }
+                IpcReply::FileAssocState { state } => {
+                    if assoc_action_completed {
+                        self.transient(4, "默认应用保护", if state.summary.is_empty() { "设置已更新".into() } else { state.summary.clone() });
+                    }
+                    self.file_assoc = Some(state);
+                }
+                IpcReply::FileAssocCandidates { ext, candidates } => {
+                    if self.assoc_candidate_pending.as_ref().is_some_and(|(pending, expected)| *pending == id && *expected == ext) {
+                        self.assoc_candidate_pending = None;
+                        if self.ui.upgrade().is_some_and(|ui| ui.global::<AppState>().get_assoc_expanded_ext().as_str() == ext) {
+                            self.assoc_candidates = candidates;
+                        }
+                    }
+                }
             },
             IpcResult::Error { error } => {
                 self.oem_busy = false;
@@ -1701,6 +1947,10 @@ fn process_inbox() {
                 IpcEvent::TelemetryTick { sample } => app.apply_telemetry(&sample),
                 IpcEvent::BatteryTick { sample } => app.apply_battery(&sample),
                 IpcEvent::OsdNotify { .. } => {}
+                IpcEvent::FileAssocChanged { state } => {
+                    app.file_assoc = Some(state);
+                    app.push_file_assoc();
+                }
             },
             Incoming::Message(IpcMessage::Response(response)) => {
                 app.on_response(response.id, response.result);
@@ -1911,6 +2161,12 @@ fn run(options: Options) -> ExitCode {
         auto_start_tried: false,
         connecting: !demo,
         headless: headless.is_some(),
+        file_assoc: demo.then(demo::file_assoc_state),
+        assoc_snapshot: if demo { demo::file_assoc_snapshot() } else { Vec::new() },
+        assoc_candidates: Vec::new(),
+        assoc_state_pending: None,
+        assoc_action_pending: None,
+        assoc_candidate_pending: None,
     };
     put_app(app);
 
@@ -1967,6 +2223,9 @@ fn run(options: Options) -> ExitCode {
         });
         state.on_zone_hsv(|h, s, v| {
             with_app(|app| app.on_zone_hsv(h, s, v));
+        });
+        state.on_assoc_select(|ext, prog_id| {
+            with_app(|app| app.select_file_assoc(ext.as_str(), prog_id.as_str()));
         });
     }
 
@@ -2123,6 +2382,12 @@ fn check_layout() -> ExitCode {
     if view::notice(&snapshot, true, false, true).is_some() {
         failures.push("可写入快照不应产生 banner".into());
     }
+    let assoc = demo::file_assoc_state();
+    if view::file_assoc_rows(&assoc, 0).len() != msilt_core::BUILTIN_FILE_ASSOC_EXTENSIONS.len()
+        || !assoc.entries.iter().any(|entry| entry.ext == ".jpg" && entry.hijack_suspect)
+        || !assoc.entries.iter().any(|entry| entry.ext == ".pdf" && entry.ucpd_protected) {
+        failures.push("默认应用保护：分类、劫持提示或 UCPD 演示数据缺失".into());
+    }
 
     println!("MSI-Toolkit UI · 布局与交互自检");
     println!("  窗口            1120x720 逻辑像素（最小 820x580，支持半屏分屏与自适应缩放）");
@@ -2131,7 +2396,8 @@ fn check_layout() -> ExitCode {
     println!("  内容区          设置页居中 1000px · 工作区居中 1200px · 悬浮 Toast 零位移渐入渐出");
     println!("  控件体系        FluentButton · FluentSegmentBar 扁平滑块 · FluentToggle · SettingsExpander");
     println!("  字体            14/13/12 px（Segoe UI Variable）· 数值 Cascadia Mono");
-    println!("  页面            8 个（总览/性能与风扇/显卡与显示/电池与电源/键盘灯效/自动化/监控与提示/系统与工具）");
+    println!("  页面            9 个（总览/性能与风扇/显卡与显示/电池与电源/键盘灯效/自动化/监控与提示/默认应用保护/系统与工具）· Ctrl + 1–9");
+    println!("  默认应用保护    8 类筛选 · 行内候选程序 · 守护/ACL 写锁 · 快照 · UCPD 监控");
     println!("  风扇节点        6 × 2 通道，单行 5 节点直输数值 + 步进微调栏，下限 {MAX_DUTY_REF}");
     println!("  键盘矩阵        1:1 实机 99 键 24 区等比键盘（上 11 + 下 13 区 / 多选 / 悬停预览 / 原生动态灯效）+ 2D HSV 色盘");
     println!("  渲染后端        纯 CPU 软件渲染（renderer-software + backend-winit，0 GPU 上下文）");
@@ -2150,6 +2416,155 @@ fn check_layout() -> ExitCode {
 
 const MAX_DUTY_REF: &str = "150% 上限";
 
+#[cfg(test)]
+mod file_assoc_ui_tests {
+    use super::*;
+    use slint::Model;
+
+    fn demo_app(ui: &AppWindow) -> App {
+        let options = Options::parse(["--demo".into(), "--page".into(), "7".into()]).unwrap();
+        let demo = true;
+        let dark = true;
+        let headless = Some(());
+        let snapshot = demo::snapshot();
+        let curves = curves_from(&snapshot);
+        let zones = ZoneEditor::new(snapshot.hardware.keyboard_zones.as_ref());
+        let gpu_oc_draft = (0, 0);
+        let report = dwm::DwmReport::default();
+        App {
+            ui: ui.as_weak(),
+            snapshot,
+            curves,
+            zones,
+            gpu_oc_draft,
+            gpu_oc_dirty: false,
+            history: History::default(),
+            demo,
+            ipc: None,
+            endpoint: options.endpoint,
+            connected: false,
+            dark,
+            started: Instant::now(),
+            report,
+            toast_visible: false,
+            toast_seq: 0,
+            toast_notice: Notice { level: 4, title: String::new(), text: String::new(), action: String::new() },
+            app_installed: !demo && updater::is_installed(),
+            demo_tick: 0,
+            subscriptions: SubscriptionPlan::default(),
+            pending_control: None,
+            pending_fan_reset: None,
+            pending_fan_curves: Vec::new(),
+            pending_fan_batch: false,
+            config: demo.then_some((0, msilt_core::AppConfig::default())),
+            config_pending: None,
+            theme_override: options.dark,
+            first_frame_ms: -1,
+            startup: if demo { demo::startup_status() } else { StartupStatus::default() },
+            oem: if demo { demo::oem_inventory() } else { OemInventory::default() },
+            oem_busy: false,
+            pending_tools_notice: None,
+            pending_auto_toast: None,
+            pending_release_toast: false,
+            pending_releases: Vec::new(),
+            auto_rules: if demo { demo::automation_rules() } else { Vec::new() },
+            auto_summary: if demo { "演示规则 · 2 条已加载".into() } else { "正在读取规则…".into() },
+            update_state: 0,
+            update_status_text: format!("当前 v{} · GitHub Releases", env!("CARGO_PKG_VERSION")),
+            update_release: None,
+            startup_update_checked: false,
+            auto_start_tried: false,
+            connecting: !demo,
+            headless: headless.is_some(),
+            file_assoc: demo.then(demo::file_assoc_state),
+            assoc_snapshot: if demo { demo::file_assoc_snapshot() } else { Vec::new() },
+            assoc_candidates: Vec::new(),
+            assoc_state_pending: None,
+            assoc_action_pending: None,
+            assoc_candidate_pending: None,
+        }
+    }
+
+    #[test]
+    fn file_assoc_ui_actions_stale_replies_and_narrow_rendering() {
+        let window = dump::install().unwrap();
+        let ui = AppWindow::new().unwrap();
+        ui.global::<Theme>().set_reduced_motion(true);
+        let mut app = demo_app(&ui);
+        let state = ui.global::<AppState>();
+        state.set_page(7);
+        state.set_nav_collapsed(true);
+        app.push_all();
+        assert!(state.get_assoc_loaded() && state.get_assoc_guard_enabled());
+        assert_eq!(state.get_assoc_rows().row_count(), msilt_core::BUILTIN_FILE_ASSOC_EXTENSIONS.len());
+        for category in 0..8 {
+            app.on_command(cmd::ASSOC_CATEGORY, category, 0);
+            assert_eq!(state.get_assoc_category(), category);
+            assert_eq!(state.get_assoc_rows().row_count(), view::file_assoc_rows(app.file_assoc.as_ref().unwrap(), category).len());
+        }
+        app.on_command(cmd::ASSOC_CATEGORY, 1, 0);
+        app.on_command_text(cmd::ASSOC_EXPAND, ".jpg".into());
+        assert_eq!(state.get_assoc_expanded_ext(), ".jpg");
+        assert!(state.get_assoc_candidates().row_count() >= 4);
+        app.select_file_assoc(".jpg", "AppX43hnxtbyyps62jhe9sqpdzxn1790zetc");
+        assert!(app.file_assoc.as_ref().unwrap().entries[0].locked);
+        assert!(!app.file_assoc.as_ref().unwrap().entries[0].hijack_suspect);
+        app.on_command_text(cmd::ASSOC_LOCK, ".jpg".into());
+        assert!(!app.file_assoc.as_ref().unwrap().entries[0].locked);
+        app.on_command(cmd::ASSOC_LOCK_GROUP, 1, 0);
+        assert!(app.file_assoc.as_ref().unwrap().entries.iter().filter(|e| e.category == FileAssocCategory::Images).all(|e| e.locked));
+        app.on_command(cmd::ASSOC_GUARD, 0, 0);
+        app.on_command(cmd::ASSOC_ACL, 0, 0);
+        assert!(!state.get_assoc_guard_enabled() && !state.get_assoc_acl_enabled());
+        app.on_command(cmd::ASSOC_GUARD, 1, 0);
+        app.on_command(cmd::ASSOC_ACL, 1, 0);
+        app.on_command_text(cmd::ASSOC_ADD, "PSD".into());
+        app.on_command(cmd::ASSOC_CATEGORY, 7, 0);
+        assert_eq!(state.get_assoc_rows().row_count(), 1);
+        app.on_command_text(cmd::ASSOC_REMOVE, ".psd".into());
+        assert_eq!(state.get_assoc_rows().row_count(), 0);
+        app.on_command(cmd::ASSOC_CATEGORY, 1, 0);
+        app.on_command_text(cmd::ASSOC_EXPAND, ".png".into());
+        app.assoc_candidate_pending = Some((77, ".png".into()));
+        let candidates = app.assoc_candidates.clone();
+        app.on_response(76, IpcResult::Ok { reply: IpcReply::FileAssocCandidates { ext: ".jpg".into(), candidates: Vec::new() } });
+        assert_eq!(app.assoc_candidates, candidates);
+        assert_eq!(app.assoc_candidate_pending, Some((77, ".png".into())));
+        app.on_response(77, IpcResult::Ok { reply: IpcReply::FileAssocCandidates { ext: ".png".into(), candidates: demo::file_assoc_candidates(".png") } });
+        assert!(app.assoc_candidate_pending.is_none());
+        app.assoc_action_pending = Some(78);
+        let assoc = app.file_assoc.as_ref().unwrap().clone();
+        app.on_response(78, IpcResult::Ok { reply: IpcReply::FileAssocState { state: assoc } });
+        assert!(app.assoc_action_pending.is_none());
+        app.push_all();
+        app.on_command_text(cmd::ASSOC_EXPAND, ".jpg".into());
+        app.dismiss_toast();
+        ui.show().unwrap();
+        for dark in [true, false] {
+            let theme = ui.global::<Theme>();
+            theme.set_dark(dark);
+            theme.set_mica(false);
+            theme.set_reduced_motion(true);
+            theme.invoke_apply();
+            for height in [580, 900] {
+                ui.window().set_size(slint::LogicalSize::new(820.0, height as f32));
+                let pixels = dump::render(&window, 820, height).unwrap();
+                let path = std::env::temp_dir().join("msilt-ui-audit-v9").join(format!("page7-candidates-{}-{height}.png", if dark { "dark" } else { "light" }));
+                dump::save(&path, &pixels).unwrap();
+                assert_eq!((pixels.width(), pixels.height()), (820, height));
+            }
+        }
+        app.on_command(cmd::PAGE, 8, 0);
+        assert_eq!(state.get_page(), 8);
+        app.on_command(cmd::PAGE, 99, 0);
+        assert_eq!(state.get_page(), 8);
+        app.on_disconnect("test disconnect".into());
+        app.push_file_assoc();
+        assert!(!state.get_assoc_loaded() && !state.get_assoc_busy());
+    }
+}
+
+
 fn main() -> ExitCode {
     let _ = PROCESS_START.set(Instant::now());
     let options = match Options::parse(std::env::args().skip(1)) {
@@ -2160,7 +2575,7 @@ fn main() -> ExitCode {
         return check_layout();
     }
     if options.help {
-        println!("msilt-ui [--demo] [--page 0..7] [--width W] [--height H] [--theme system|light|dark] [--dump-png PATH] [--pipe NAME] [--check-layout]");
+        println!("msilt-ui [--demo] [--page 0..8] [--width W] [--height H] [--theme system|light|dark] [--dump-png PATH] [--pipe NAME] [--check-layout]");
         return ExitCode::SUCCESS;
     }
     run(options)

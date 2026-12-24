@@ -59,7 +59,7 @@ use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VariantClear,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+    FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_Windows,
     IShellLinkW, KNOWN_FOLDER_FLAG, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     SHGetKnownFolderPath, ShellExecuteExW, ShellLink,
 };
@@ -581,7 +581,7 @@ pub fn run_install(opts: &InstallOptions, progress: impl Fn(u32, &str)) -> Resul
     wait_for_daemon(&target_dir)?;
 
     if opts.launch_ui {
-        launch_ui_medium(&ui_exe);
+        launch_ui_medium(&ui_exe)?;
     }
 
     if opts.from_update {
@@ -598,7 +598,8 @@ pub fn run_uninstall(opts: &UninstallOptions, progress: impl Fn(u32, &str)) -> R
     }
     let target_dir = install_dir();
 
-    progress(15, "正在停止 MSI-Toolkit 后台服务与界面…");
+    progress(15, "正在解除默认应用锁并停止 MSI-Toolkit 后台服务与界面…");
+    release_file_assoc_locks(&target_dir);
     stop_running_processes();
 
     progress(38, "正在移除开机任务、快捷方式与系统应用项…");
@@ -623,6 +624,7 @@ pub fn run_uninstall(opts: &UninstallOptions, progress: impl Fn(u32, &str)) -> R
             "uninstall.ps1",
             "uninstall.cmd",
             "README.txt",
+            "THIRD_PARTY_NOTICES.md",
         ] {
             let _ = fs::remove_file(target_dir.join(name));
         }
@@ -643,6 +645,18 @@ pub fn run_uninstall(opts: &UninstallOptions, progress: impl Fn(u32, &str)) -> R
 }
 
 // ── Process management ──────────────────────────────────────────────────────
+
+fn release_file_assoc_locks(dir: &Path) {
+    let cli = dir.join("msilt-cli.exe");
+    if !cli.is_file() || find_pids_by_name(&["msilt-daemon.exe"]).is_empty() {
+        return;
+    }
+    let _ = Command::new(&cli)
+        .args(["assoc", "guard", "off"])
+        .current_dir(dir)
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output();
+}
 
 fn stop_running_processes() {
     let targets = find_pids_by_name(&["msilt-ui.exe", "msilt-daemon.exe"]);
@@ -1076,7 +1090,20 @@ pub fn wizard_action(args: &[String]) -> Result<(), String> {
 
     match action {
         "--wizard-stop" => stop_running_processes(),
+        "--wizard-launch" => {
+            let dir = std::env::current_exe()
+                .map_err(|e| format!("无法获取安装目录：{e}"))?
+                .parent()
+                .ok_or("无法获取安装目录")?
+                .to_path_buf();
+            launch_ui_medium(&dir.join("msilt-ui.exe"))?;
+        }
         "--wizard-remove" => {
+            let dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .unwrap_or_else(install_dir);
+            release_file_assoc_locks(&dir);
             stop_running_processes();
             remove_daemon_task();
             remove_user_run_key();
@@ -1180,10 +1207,15 @@ fn remove_daemon_task() {
     });
 }
 
-fn launch_ui_medium(ui_exe: &Path) {
-    // Delegating to explorer.exe ensures msilt-ui.exe runs in the Medium-integrity
-    // desktop session (never High integrity) so daemon IPC UI authentication succeeds.
-    let _ = Command::new("explorer.exe").arg(ui_exe).spawn();
+fn launch_ui_medium(ui_exe: &Path) -> Result<(), String> {
+    // The installer may itself start elevated, so runasoriginaluser can still be
+    // High integrity. Delegate to the desktop shell for the UI's Medium token.
+    let explorer = known_folder(&FOLDERID_Windows)?.join("explorer.exe");
+    Command::new(explorer)
+        .arg(ui_exe)
+        .spawn()
+        .map_err(|e| format!("无法启动界面：{e}"))?;
+    Ok(())
 }
 
 fn schedule_dir_self_delete(dir: &Path) {

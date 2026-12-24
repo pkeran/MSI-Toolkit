@@ -19,6 +19,7 @@ import { LightingPage } from "pages/lighting.slint";
 import { AutomationPage } from "pages/automation.slint";
 import { MonitorPage } from "pages/monitor.slint";
 import { SystemPage } from "pages/system.slint";
+import { FileAssocPage } from "pages/file_assoc.slint";
 
 export { Theme } from "theme.slint";
 export { AppState, Fmt } from "state.slint";
@@ -36,8 +37,8 @@ export component AppWindow inherits Window {
     default-font-size: Theme.font-body;
     forward-focus: keys;
 
-    property <[string]> nav-labels: ["总览", "性能与风扇", "显卡与显示", "电池与电源", "键盘灯效", "自动化", "监控与提示", "系统与工具"];
-    property <[string]> nav-glyphs: ["dashboard", "gauge", "display", "battery", "keyboard", "bolt", "pulse", "sliders"];
+    property <[string]> nav-labels: ["总览", "性能与风扇", "显卡与显示", "电池与电源", "键盘灯效", "自动化", "监控与提示", "默认应用保护", "系统与工具"];
+    property <[string]> nav-glyphs: ["dashboard", "gauge", "display", "battery", "keyboard", "bolt", "pulse", "shield", "sliders"];
     // WinUI 3 NavigationView Large breakpoint (1008px); auto-syncs on breakpoint crossing while
     // still allowing manual expand/collapse at any width without dead clicks.
     property <bool> narrow-win: root.width < 1008px;
@@ -59,7 +60,7 @@ export component AppWindow inherits Window {
 
     // Mature Win11 Settings / PowerToys reading measures:
     // Settings list pages cap at 1000px; visual workspace pages cap at 1200px (never stretch absurdly on ultrawide).
-    property <bool> settings-measure: AppState.page == 2 || AppState.page == 3 || AppState.page == 5 || AppState.page == 7;
+    property <bool> settings-measure: AppState.page == 2 || AppState.page == 3 || AppState.page == 5 || AppState.page == 7 || AppState.page == 8;
     property <length> measure-w: root.settings-measure ? 1000px : 1200px;
     property <bool> sys-oem-expanded: false;
     property <bool> sys-diag-expanded: false;
@@ -79,6 +80,7 @@ export component AppWindow inherits Window {
                 if e.text == "6" { AppState.command(10, 5, 0); return accept; }
                 if e.text == "7" { AppState.command(10, 6, 0); return accept; }
                 if e.text == "8" { AppState.command(10, 7, 0); return accept; }
+                if e.text == "9" { AppState.command(10, 8, 0); return accept; }
                 if e.text == "b" || e.text == "B" { AppState.command(11, 0, 0); return accept; }
             }
             return reject;
@@ -202,9 +204,9 @@ export component AppWindow inherits Window {
 
                 property <length> inset: 4px;
                 property <length> row-step: 38px;
-                property <length> footer-y: max(nav-rail.inset + nav-rail.row-step * 7 + 8px, nav-rail.height - nav-rail.inset - Theme.nav-item-h);
+                property <length> footer-y: max(nav-rail.inset + nav-rail.row-step * 8 + 8px, nav-rail.height - nav-rail.inset - Theme.nav-item-h);
 
-                for i in 7 : NavItem {
+                for i in 8 : NavItem {
                     x: nav-rail.inset;
                     y: nav-rail.inset + nav-rail.row-step * i;
                     width: nav-rail.width - 2 * nav-rail.inset;
@@ -234,16 +236,16 @@ export component AppWindow inherits Window {
                     x: nav-rail.inset;
                     y: nav-rail.footer-y;
                     width: nav-rail.width - 2 * nav-rail.inset;
-                    label: root.nav-labels[7];
-                    glyph: root.nav-glyphs[7];
-                    selected: AppState.page == 7;
+                    label: root.nav-labels[8];
+                    glyph: root.nav-glyphs[8];
+                    selected: AppState.page == 8;
                     collapsed: root.collapsed;
                     badge: AppState.update-state == 3 ? "新" : "";
-                    activated => { AppState.command(10, 7, 0); }
+                    activated => { AppState.command(10, 8, 0); }
                     hover-changed(h) => {
                         if h {
-                            root.hovered-nav = 7;
-                        } else if root.hovered-nav == 7 {
+                            root.hovered-nav = 8;
+                        } else if root.hovered-nav == 8 {
                             root.hovered-nav = -1;
                         }
                     }
@@ -256,7 +258,7 @@ export component AppWindow inherits Window {
                     height: 16px;
                     border-radius: 2px;
                     background: Theme.accent;
-                    y: (AppState.page == 7 ? nav-rail.footer-y : (nav-rail.inset + nav-rail.row-step * AppState.page)) + 10px;
+                    y: (AppState.page == 8 ? nav-rail.footer-y : (nav-rail.inset + nav-rail.row-step * AppState.page)) + 10px;
                     animate y { duration: Theme.dur-nav; easing: cubic-bezier(0.16, 1.0, 0.3, 1.0); }
                 }
             }
@@ -374,7 +376,10 @@ export component AppWindow inherits Window {
                                 width: scroll.inner-w;
                                 viewport-h: scroll.avail-h;
                             }
-                            if AppState.page == 7 : SystemPage {
+                            if AppState.page == 7 : FileAssocPage {
+                                width: scroll.inner-w;
+                            }
+                            if AppState.page == 8 : SystemPage {
                                 width: scroll.inner-w;
                                 oem-expanded <=> root.sys-oem-expanded;
                                 diag-expanded <=> root.sys-diag-expanded;
@@ -413,7 +418,7 @@ export component AppWindow inherits Window {
     // ── Collapsed sidebar floating hover tooltip (Win11 Fluent 2 pill) ──────
     if root.collapsed && root.hovered-nav >= 0 && root.hovered-nav < root.nav-labels.length : Rectangle {
         x: root.nav-width + 6px;
-        y: Theme.topbar-h + (root.hovered-nav == 7
+        y: Theme.topbar-h + (root.hovered-nav == 8
             ? nav-rail.footer-y
             : (nav-rail.inset + nav-rail.row-step * root.hovered-nav)) + 4px;
         height: 28px;

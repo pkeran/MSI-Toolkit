@@ -18,6 +18,7 @@ pub(crate) const WAKE_WINDOW: usize = 1;
 pub(crate) const WAKE_HAL: usize = 2;
 pub(crate) const WAKE_STOP: usize = 3;
 pub(crate) const WAKE_TIMER: usize = 4;
+pub(crate) const WAKE_ASSOC: usize = 5;
 pub(crate) const PIPE_KEY: usize = 16;
 
 #[derive(Clone)]

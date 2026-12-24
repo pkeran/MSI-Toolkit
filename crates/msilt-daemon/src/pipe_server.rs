@@ -7,7 +7,7 @@ use std::{
 };
 
 use msilt_core::{
-    BatterySample, ClientKind, ErrorCode, FRAME_HEADER_LEN, IpcError, IpcEvent, IpcMessage,
+    BatterySample, ClientKind, ErrorCode, FRAME_HEADER_LEN, FileAssocState, IpcError, IpcEvent, IpcMessage,
     IpcReply, IpcRequest, IpcResponse, IpcResult, MAX_FRAME_PAYLOAD, OsdKind, Subscriptions,
     SystemSnapshot, TelemetrySample,
 };
@@ -64,6 +64,7 @@ struct Connection {
     topics: Subscriptions,
     response: Option<IpcResponse>,
     state: Option<Arc<SystemSnapshot>>,
+    file_assoc: Option<FileAssocState>,
     sample: Option<TelemetrySample>,
     battery: Option<BatterySample>,
     osd: Option<(u64, OsdKind)>,
@@ -84,6 +85,7 @@ impl Connection {
             topics: Subscriptions::default(),
             response: None,
             state: None,
+            file_assoc: None,
             sample: None,
             battery: None,
             osd: None,
@@ -122,6 +124,7 @@ impl Connection {
             .map(|snapshot| IpcEvent::StateChanged {
                 snapshot: (*snapshot).clone(),
             })
+            .or_else(|| self.file_assoc.take().map(|state| IpcEvent::FileAssocChanged { state }))
             .or_else(|| {
                 self.osd
                     .take()
@@ -558,6 +561,7 @@ impl PipeServer {
             connection.topics = topics;
             if !topics.state {
                 connection.state = None;
+                connection.file_assoc = None;
             }
             if !topics.osd {
                 connection.osd = None;
@@ -616,6 +620,10 @@ impl PipeServer {
         for connection in self.active_mut().filter(|c| c.topics.state) {
             connection.state = Some(snapshot.clone());
         }
+    }
+
+    pub(crate) fn send_file_assoc(&mut self,state: &FileAssocState) {
+        for connection in self.active_mut().filter(|c| c.topics.state) { connection.file_assoc=Some(state.clone()); }
     }
 
     pub(crate) fn send_osd(&mut self, revision: u64, kind: OsdKind) {
@@ -689,5 +697,20 @@ impl Drop for PipeServer {
             };
             self.completed(packet, Instant::now());
         }
+    }
+}
+
+#[cfg(test)]
+mod assoc_tests {
+    use super::*;
+    #[test]
+    fn association_events_are_coalesced_behind_responses() {
+        let mut c=Connection::new(1,Instant::now());
+        c.response=Some(IpcResponse { id:1,result:IpcResult::Ok { reply:IpcReply::OsdShown {} } });
+        c.file_assoc=Some(FileAssocState { blocked_total:1,..Default::default() });
+        c.file_assoc=Some(FileAssocState { blocked_total:2,..Default::default() });
+        assert!(matches!(c.next_message(),Some(IpcMessage::Response(_))));
+        let Some(IpcMessage::Event(IpcEvent::FileAssocChanged { state }))=c.next_message() else { panic!("missing association event"); };
+        assert_eq!(state.blocked_total,2); assert!(c.next_message().is_none());
     }
 }

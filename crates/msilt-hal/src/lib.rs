@@ -13,6 +13,8 @@ pub mod disabler;
 #[cfg(windows)]
 pub mod display;
 #[cfg(windows)]
+pub mod file_assoc;
+#[cfg(windows)]
 mod executor;
 #[cfg(windows)]
 pub mod hid_rgb;

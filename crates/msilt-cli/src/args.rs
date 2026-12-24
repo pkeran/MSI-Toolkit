@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::str::FromStr;
 
-use msilt_core::{ControlChange, ControlTarget, FanChannel, PerformanceMode};
+use msilt_core::{ControlChange, ControlTarget, FanChannel, PerformanceMode,FileAssocAction,normalize_extension,is_valid_prog_id};
 
 pub const USAGE: &str = "Usage: msilt-cli [--json] <command>
 
@@ -19,6 +19,13 @@ Commands:
   color <profile-id>          Use an ID listed by status, not a file path.
   release <target>            Return a manual override to automatic control.
   config get
+  assoc status
+  assoc candidates <ext>
+  assoc set <ext> <progid>
+  assoc lock <ext>
+  assoc unlock <ext>
+  assoc guard <on|off>
+  assoc enforce
 
 Release targets: mode, fan-curve-cpu, fan-curve-gpu, cooler-boost,
                  charge-limit, refresh, brightness, color, keyboard-lighting,
@@ -38,6 +45,9 @@ pub enum Invocation {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
+    AssocStatus,
+    AssocCandidates(String),
+    AssocManage(FileAssocAction),
     Status,
     Control(ControlChange),
     FanCurve { channel: FanChannel, duties: [u8; 5] },
@@ -73,6 +83,21 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, &'s
         };
     }
 
+    if words.first().is_some_and(|s| s=="assoc") {
+        let values: Vec<&str>=words.iter().skip(1).map(String::as_str).collect();
+        let ext=|raw: &str| normalize_extension(raw).ok_or("invalid file extension");
+        let action=match values.as_slice() {
+            ["status"] => Action::AssocStatus,
+            ["candidates",e] => Action::AssocCandidates(ext(e)?),
+            ["set",e,p] if is_valid_prog_id(p) => Action::AssocManage(FileAssocAction::SetDefault { ext:ext(e)?,prog_id:(*p).into(),lock:false }),
+            ["lock",e] => Action::AssocManage(FileAssocAction::SetLock { ext:ext(e)?,locked:true }),
+            ["unlock",e] => Action::AssocManage(FileAssocAction::SetLock { ext:ext(e)?,locked:false }),
+            ["guard",mode @ ("on"|"off")] => Action::AssocManage(FileAssocAction::SetGuardConfig { enabled:*mode=="on",acl_lock:*mode=="on" }),
+            ["enforce"] => Action::AssocManage(FileAssocAction::EnforceNow {}),
+            _ => return Err("assoc expects status, candidates <ext>, set <ext> <progid>, lock/unlock <ext>, guard on/off, or enforce"),
+        };
+        return Ok(Invocation::Run { action,json });
+    }
     let mut words = words.iter().map(String::as_str);
     let cmd = words.next().ok_or("a command is required")?;
     let value = words.next();
@@ -457,5 +482,12 @@ mod tests {
             assert!(parse_words(words).is_err(), "accepted {words:?}");
         }
         assert!(parse_words(&["color", &"a".repeat(65)]).is_err());
+    }
+    #[test]
+    fn concise_assoc_commands_validate_before_ipc() {
+        assert_eq!(parse_words(&["assoc","status"]),Ok(Invocation::Run { action:Action::AssocStatus,json:false }));
+        assert_eq!(parse_words(&["--json","assoc","candidates","JPG"]),Ok(Invocation::Run { action:Action::AssocCandidates(".jpg".into()),json:true }));
+        for values in [&["assoc","set","PNG",r"Applications\Photo.exe"][..],&["assoc","lock","jpg"][..],&["assoc","unlock","png"][..],&["assoc","guard","on"][..],&["assoc","guard","off"][..],&["assoc","enforce"][..]] { assert!(parse_words(values).is_ok()); }
+        for values in [&["assoc"][..],&["assoc","set","jpg",r"..\bad"][..],&["assoc","guard","true"][..],&["assoc","candidates","a\\b"][..],&["assoc","lock","jpg","extra"][..]] { assert!(parse_words(values).is_err()); }
     }
 }

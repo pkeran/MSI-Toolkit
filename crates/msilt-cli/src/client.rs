@@ -6,7 +6,7 @@ use msilt_core::ipc::{
     ClientKind, FRAME_HEADER_LEN, FrameError, IPC_VERSION, IpcCommand, IpcMessage, IpcReply,
     IpcResponse, IpcResult, decode_server_frame,
 };
-use msilt_core::{ControlChange, ControlTarget, FanChannel, FanCurve, FanPoint};
+use msilt_core::{ControlChange, ControlTarget, FanChannel, FanCurve, FanPoint,FileAssocAction};
 
 use crate::args::Action;
 
@@ -100,6 +100,9 @@ pub fn execute_with_frame(
     };
     let revision = snapshot.revision;
     let (command, expected) = match action {
+        Action::AssocStatus => (IpcCommand::GetFileAssocState {},ReplyKind::Assoc),
+        Action::AssocCandidates(ext) => (IpcCommand::GetFileAssocCandidates { ext },ReplyKind::Candidates),
+        Action::AssocManage(action) => (IpcCommand::ManageFileAssoc { action },ReplyKind::AssocWrite),
         Action::Status => (IpcCommand::GetSnapshot {}, ReplyKind::Snapshot),
         Action::ConfigGet => (IpcCommand::GetConfig {}, ReplyKind::Config),
         Action::FanAuto => (
@@ -161,6 +164,8 @@ pub fn execute_with_frame(
     let response = client
         .request(2, command, COMMAND_TIMEOUT)
         .and_then(|response| match (&response.result, expected) {
+            (IpcResult::Ok { reply:IpcReply::FileAssocState { .. } },ReplyKind::Assoc|ReplyKind::AssocWrite)
+            | (IpcResult::Ok { reply:IpcReply::FileAssocCandidates { .. } },ReplyKind::Candidates) => Ok(response),
             (IpcResult::Error { .. }, _)
             | (
                 IpcResult::Ok {
@@ -185,7 +190,7 @@ pub fn execute_with_frame(
         .map_err(|cause| ClientError {
             phase: "IPC command failed",
             cause,
-            outcome_unknown: matches!(expected, ReplyKind::Applied),
+            outcome_unknown: matches!(expected, ReplyKind::Applied|ReplyKind::AssocWrite),
         })?;
     Ok((response, client.frame))
 }
@@ -200,6 +205,9 @@ fn handshake_error(cause: Failure) -> ClientError {
 
 #[derive(Clone, Copy)]
 enum ReplyKind {
+    Assoc,
+    AssocWrite,
+    Candidates,
     Snapshot,
     Config,
     Applied,
@@ -265,6 +273,26 @@ fn encode_cli_request(id: u64, command: &IpcCommand, out: &mut Vec<u8>) -> Resul
         } => write!(out, r#""op":"hello","version":{version},"client":"cli""#)?,
         IpcCommand::GetSnapshot {} => out.extend_from_slice(br#""op":"getSnapshot""#),
         IpcCommand::GetConfig {} => out.extend_from_slice(br#""op":"getConfig""#),
+        IpcCommand::GetFileAssocState {} => out.extend_from_slice(br#""op":"getFileAssocState""#),
+        IpcCommand::GetFileAssocCandidates { ext } => {
+            out.extend_from_slice(br#""op":"getFileAssocCandidates","ext":"#); json_string(out,ext)?;
+        },
+        IpcCommand::ManageFileAssoc { action } => {
+            out.extend_from_slice(br#""op":"manageFileAssoc","action":{"#);
+            match action {
+                FileAssocAction::SetDefault { ext,prog_id,lock } => {
+                    out.extend_from_slice(br#""action":"setDefault","ext":"#); json_string(out,ext)?;
+                    out.extend_from_slice(br#","prog_id":"#); json_string(out,prog_id)?; write!(out,",\"lock\":{lock}")?;
+                },
+                FileAssocAction::SetLock { ext,locked } => {
+                    out.extend_from_slice(br#""action":"setLock","ext":"#); json_string(out,ext)?; write!(out,",\"locked\":{locked}")?;
+                },
+                FileAssocAction::SetGuardConfig { enabled,acl_lock } => write!(out,r#""action":"setGuardConfig","enabled":{enabled},"acl_lock":{acl_lock}"#)?,
+                FileAssocAction::EnforceNow {} => out.extend_from_slice(br#""action":"enforceNow""#),
+                _ => return Err(Failure::Protocol("unsupported CLI association action")),
+            }
+            out.push(b'}');
+        },
         IpcCommand::ResetFanMode { expected_revision } => write!(
             out,
             r#""op":"resetFanMode","expectedRevision":{expected_revision}"#
@@ -367,6 +395,19 @@ fn encode_cli_request(id: u64, command: &IpcCommand, out: &mut Vec<u8>) -> Resul
     Ok(())
 }
 
+fn json_string(out: &mut Vec<u8>,s: &str) -> io::Result<()> {
+    out.push(b'"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.extend_from_slice(br#"\""#),
+            '\\' => out.extend_from_slice(br#"\\"#),
+            c if c<'\u{20}' => write!(out,"\\u{:04x}",c as u32)?,
+            c => { let mut bytes=[0;4]; out.extend_from_slice(c.encode_utf8(&mut bytes).as_bytes()); },
+        }
+    }
+    out.push(b'"'); Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +421,20 @@ mod tests {
         AppConfig, ControlChange, ControlTarget, FanChannel, PerformanceMode, SystemSnapshot,
     };
 
+    #[test]
+    fn association_encoder_matches_core_and_escapes_progids() {
+        for command in [
+            IpcCommand::GetFileAssocState {},
+            IpcCommand::GetFileAssocCandidates { ext:".msilt_unit_probe".into() },
+            IpcCommand::ManageFileAssoc { action:FileAssocAction::SetDefault { ext:".jpg".into(),prog_id:r"Applications\照片.exe".into(),lock:false } },
+            IpcCommand::ManageFileAssoc { action:FileAssocAction::SetLock { ext:".jpg".into(),locked:true } },
+            IpcCommand::ManageFileAssoc { action:FileAssocAction::SetGuardConfig { enabled:false,acl_lock:false } },
+            IpcCommand::ManageFileAssoc { action:FileAssocAction::EnforceNow {} },
+        ] {
+            let mut out=Vec::new(); encode_cli_request(2,&command,&mut out).unwrap();
+            assert_eq!(out,encode_frame(&IpcMessage::Request(IpcRequest { id:2,ttl_ms:None,command })).unwrap());
+        }
+    }
     #[test]
     fn cli_control_encoder_matches_frozen_v1_and_rejects_unescaped_input() {
         for change in [

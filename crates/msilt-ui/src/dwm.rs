@@ -402,6 +402,72 @@ pub fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(owner: *mut c_void, operation: *const u16, file: *const u16,
+        parameters: *const u16, directory: *const u16, show: i32) -> isize;
+}
+
+#[repr(C)]
+struct OpenFileNameW {
+    size: u32,
+    owner: *mut c_void,
+    instance: *mut c_void,
+    filter: *const u16,
+    custom_filter: *mut u16,
+    max_custom_filter: u32,
+    filter_index: u32,
+    file: *mut u16,
+    max_file: u32,
+    file_title: *mut u16,
+    max_file_title: u32,
+    initial_directory: *const u16,
+    title: *const u16,
+    flags: u32,
+    file_offset: u16,
+    file_extension: u16,
+    default_extension: *const u16,
+    custom_data: isize,
+    hook: *mut c_void,
+    template: *const u16,
+    reserved: *mut c_void,
+    reserved_flags: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+unsafe extern "system" {
+    fn GetOpenFileNameW(dialog: *mut OpenFileNameW) -> i32;
+}
+
+pub fn open_default_apps_settings() {
+    let uri = wide("ms-settings:defaultapps");
+    let open = wide("open");
+    unsafe { ShellExecuteW(std::ptr::null_mut(), open.as_ptr(), uri.as_ptr(),
+        std::ptr::null(), std::ptr::null(), 1); }
+}
+
+pub fn pick_executable_file(owner: Option<HWND>) -> Option<String> {
+    let filter = wide("应用程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0");
+    let title = wide("选择默认打开程序");
+    let extension = wide("exe");
+    let mut file = [0u16; 1024];
+    // All unused pointers remain null for the lifetime of the modal dialog.
+    let mut dialog: OpenFileNameW = unsafe { std::mem::zeroed() };
+    dialog.size = std::mem::size_of::<OpenFileNameW>() as u32;
+    dialog.owner = owner.map_or(std::ptr::null_mut(), |hwnd| hwnd.0);
+    dialog.filter = filter.as_ptr();
+    dialog.filter_index = 1;
+    dialog.file = file.as_mut_ptr();
+    dialog.max_file = file.len() as u32;
+    dialog.title = title.as_ptr();
+    dialog.default_extension = extension.as_ptr();
+    dialog.flags = 0x1000 | 0x0800 | 0x0008; // FILEMUSTEXIST | PATHMUSTEXIST | NOCHANGEDIR
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 { return None; }
+    let end = file.iter().position(|ch| *ch == 0)?;
+    String::from_utf16(&file[..end]).ok()
+}
+
 /// Current `PrivateUsage` in KiB — the number quoted in the performance budget
 /// (12.6 MiB on the reference machine with the software renderer).
 pub fn private_kib() -> Option<u32> {
@@ -420,6 +486,13 @@ pub fn private_kib() -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_executable_picker_has_the_windows_abi_and_double_null_filter() {
+        assert_eq!(std::mem::size_of::<OpenFileNameW>(), if cfg!(target_pointer_width = "64") { 152 } else { 88 });
+        let filter = wide("应用程序 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0");
+        assert!(filter.ends_with(&[0, 0]));
+    }
 
     #[test]
     fn accent_palette_extracts_win11_light2_and_dark1() {

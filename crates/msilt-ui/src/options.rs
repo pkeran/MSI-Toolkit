@@ -25,7 +25,7 @@ impl Options {
                 "--page" | "--width" | "--height" | "--theme" | "--dump-png" | "--pipe" => {
                     let value = args.next().ok_or_else(|| format!("{arg} 缺少参数"))?;
                     match arg.as_str() {
-                        "--page" => options.page = value.parse().ok().filter(|n| (0..8).contains(n)).ok_or("--page 取值为 0..7")?,
+                        "--page" => options.page = value.parse().ok().filter(|n| (0..9).contains(n)).ok_or("--page 取值为 0..8")?,
                         "--width" => options.width = dimension(&value)?,
                         "--height" => options.height = dimension(&value)?,
                         "--theme" => options.dark = match value.as_str() { "dark" => Some(true), "light" => Some(false), "system" => None, _ => return Err("--theme 取值为 system/light/dark".into()) },
@@ -55,6 +55,7 @@ mod tests {
         let o = parse(&["--demo", "--page", "7", "--width", "1280", "--height", "800", "--theme", "light", "--dump-png", "page.png"]).unwrap();
         assert_eq!((o.width, o.height, o.page, o.dark), (1280, 800, 7, Some(false)));
         assert!(o.demo && o.dump_png.is_some());
-        for args in [&["--page", "8"][..], &["--width", "0"], &["--height"], &["--theme", "neon"], &["--bogus"]] { assert!(parse(args).is_err()); }
+        assert_eq!(parse(&["--page", "8"]).unwrap().page, 8);
+        for args in [&["--page", "9"][..], &["--page", "-1"], &["--width", "0"], &["--height"], &["--theme", "neon"], &["--bogus"]] { assert!(parse(args).is_err()); }
     }
 }

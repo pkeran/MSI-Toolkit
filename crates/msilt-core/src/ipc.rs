@@ -5,8 +5,9 @@ use thiserror::Error;
 
 use crate::{
     AppConfig, AutomationPreset, AutomationRuleView, BatterySample, ControlChange, ControlError,
-    ControlTarget, HalError, OemAction, OemInventory, OsdKind, StartupStatus, SystemSnapshot,
-    TelemetrySample, TransactionFailure, WriteGuardError, model::str_enum_serde,
+    ControlTarget, FileAssocAction, FileAssocCandidate, FileAssocState, HalError, OemAction,
+    OemInventory, OsdKind, StartupStatus, SystemSnapshot, TelemetrySample, TransactionFailure,
+    WriteGuardError, model::str_enum_serde,
 };
 
 pub const PIPE_NAME: &str = r"\\.\pipe\MSIToolkit-IPC-v1";
@@ -97,6 +98,9 @@ pub enum IpcCommand {
     DeleteAutomationRule { id: String },
     DryRunAutomation {},
     TestOsd {},
+    GetFileAssocState {},
+    GetFileAssocCandidates { ext: String },
+    ManageFileAssoc { action: FileAssocAction },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +127,8 @@ pub enum IpcReply {
     SystemTools { startup: StartupStatus, oem: OemInventory },
     AutomationRules { rules: Vec<AutomationRuleView>, summary: String },
     OsdShown {},
+    FileAssocState { state: FileAssocState },
+    FileAssocCandidates { ext: String, candidates: Vec<FileAssocCandidate> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +229,7 @@ pub enum IpcEvent {
     TelemetryTick { sample: TelemetrySample },
     BatteryTick { sample: BatterySample },
     OsdNotify { revision: u64, kind: OsdKind },
+    FileAssocChanged { state: FileAssocState },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

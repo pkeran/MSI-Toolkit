@@ -5,18 +5,10 @@ use std::io::{self, Write};
 use msilt_core::{
     FRAME_HEADER_LEN, FrameError, IpcEvent, IpcRequest, IpcResponse, MAX_FRAME_PAYLOAD,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-#[derive(Deserialize)]
-#[serde(
-    tag = "type",
-    content = "message",
-    rename_all = "camelCase",
-    deny_unknown_fields
-)]
-enum Incoming {
-    Request(IpcRequest),
-}
+#[path = "daemon_wire_request.rs"]
+mod request;
 
 #[derive(Serialize)]
 #[serde(tag = "type", content = "message", rename_all = "camelCase")]
@@ -37,7 +29,7 @@ pub fn decode_request(input: &[u8]) -> Result<Option<(IpcRequest, usize)>, Frame
     let Some(body) = input.get(FRAME_HEADER_LEN..end) else {
         return Ok(None);
     };
-    let Incoming::Request(request) = serde_json::from_slice(body)?;
+    let request = request::decode(body)?;
     Ok(Some((request, end)))
 }
 
@@ -117,5 +109,50 @@ mod tests {
             encode_frame(&IpcMessage::Response(response)).unwrap()
         );
         assert!(decode_request(&bounded).is_err());
+    }
+
+    #[test]
+    fn compact_decoder_matches_every_command_and_assoc_action() {
+        use msilt_core::*;
+        let mut commands=vec![
+            IpcCommand::Hello { version:1,client:ClientKind::Cli },IpcCommand::GetSnapshot {},
+            IpcCommand::SetSubscriptions { topics:Subscriptions::default() },
+            IpcCommand::Control { expected_revision:3,change:ControlChange::SetKeyboardLighting { zones:[Rgb8 { r:0,g:0,b:0 };KEYBOARD_ZONE_COUNT],effect:KeyboardEffect::Static,speed:KeyboardSpeed::Medium } },
+            IpcCommand::ReleaseManualOverride { expected_revision:4,target:ControlTarget::FanCurve { channel:FanChannel::Gpu } },
+            IpcCommand::ResetFanMode { expected_revision:3 },IpcCommand::GetConfig {},
+            IpcCommand::SetConfig { expected_revision:3,config:AppConfig::default() },IpcCommand::GetSystemTools {},
+            IpcCommand::SetStartup { enabled:false },IpcCommand::ManageOem { action:OemAction::RestoreBackup {} },
+            IpcCommand::GetAutomationRules {},IpcCommand::SetAutomationRuleEnabled { id:"测试\\rule".into(),enabled:true },
+            IpcCommand::AddAutomationPreset { preset:AutomationPreset::BatterySilent60Hz },IpcCommand::DeleteAutomationRule { id:"a".into() },
+            IpcCommand::DryRunAutomation {},IpcCommand::TestOsd {},IpcCommand::GetFileAssocState {},IpcCommand::GetFileAssocCandidates { ext:".jpg".into() },
+        ];
+        for action in [
+            FileAssocAction::SetDefault { ext:".jpg".into(),prog_id:r"Applications\照片.exe".into(),lock:true },
+            FileAssocAction::SetCustomExe { ext:".png".into(),exe_path:r"C:\Photo.exe".into(),display_name:None,lock:false },
+            FileAssocAction::ApplyCategoryDefault { category:FileAssocCategory::Images,prog_id:"Photos".into(),lock:false },
+            FileAssocAction::ApplyCategoryCustomExe { category:FileAssocCategory::Custom,exe_path:r"C:\Photo.exe".into(),display_name:Some("照片".into()),lock:true },
+            FileAssocAction::SetLock { ext:".jpg".into(),locked:true },FileAssocAction::LockAllCategory { category:FileAssocCategory::Images,locked:true },
+            FileAssocAction::LockAll { locked:false },FileAssocAction::SetGuardConfig { enabled:true,acl_lock:false },
+            FileAssocAction::AddExtension { ext:".msilt_unit_probe".into(),category:FileAssocCategory::Custom },
+            FileAssocAction::RemoveExtension { ext:".msilt_unit_probe".into() },FileAssocAction::SaveSnapshot {},FileAssocAction::RestoreSnapshot {},FileAssocAction::EnforceNow {},FileAssocAction::ClearEvents {},
+        ] { commands.push(IpcCommand::ManageFileAssoc { action }); }
+        for command in commands {
+            let r=IpcRequest { id:7,ttl_ms:Some(123),command };
+            let bytes=encode_frame(&IpcMessage::Request(r.clone())).unwrap();
+            assert_eq!(decode_request(&bytes).unwrap(),Some((r,bytes.len())));
+        }
+    }
+    #[test]
+    fn compact_decoder_rejects_duplicate_unknown_and_wrong_fields() {
+        for body in [
+            r#"{"type":"request","type":"request","message":{}}"#,
+            r#"{"type":"request","message":{"id":1,"command":{"op":"getSnapshot","enabled":true}}}"#,
+            r#"{"type":"request","message":{"id":1,"command":{"op":"getSnapshot","op":"getSnapshot"}}}"#,
+            r#"{"type":"request","message":{"id":1,"command":{"op":"manageFileAssoc","action":{"action":"setLock","ext":".jpg","locked":true,"extra":1}}}}"#,
+            r#"{"type":"request","message":{"id":1,"command":{"op":"setStartup","enabled":null}}}"#,
+        ] {
+            let mut bytes=(body.len() as u32).to_le_bytes().to_vec(); bytes.extend_from_slice(body.as_bytes());
+            assert!(decode_request(&bytes).is_err());
+        }
     }
 }

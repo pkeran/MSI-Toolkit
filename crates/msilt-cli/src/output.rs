@@ -14,6 +14,19 @@ pub fn write_json(out: &mut impl Write, verified_frame: &[u8]) -> io::Result<()>
 
 pub fn write(out: &mut impl Write, response: &IpcResponse) -> io::Result<()> {
     match &response.result {
+        IpcResult::Ok { reply:IpcReply::FileAssocState { state } } => {
+            writeln!(out,"{}",state.summary)?;
+            writeln!(out,"Guard: {}; ACL: {}; hash: {}; intercepted: {}",on_off(state.guard_enabled),on_off(state.acl_lock_enabled),state.hash_version,state.blocked_total)?;
+            for e in &state.entries {
+                writeln!(out,"{}: {} [{}]{}{}{}",e.ext,e.current_app_name,e.current_prog_id,if e.locked { " locked" } else { "" },if e.drifted { " drifted" } else { "" },if e.ucpd_protected { " Windows protected" } else { "" })?;
+            }
+            Ok(())
+        },
+        IpcResult::Ok { reply:IpcReply::FileAssocCandidates { ext,candidates } } => {
+            writeln!(out,"Candidates for {ext}:")?;
+            for c in candidates { writeln!(out,"{}: {}{}{}",c.prog_id,c.app_name,if c.is_current { " (current)" } else { "" },if c.hijack_suspect { " (suspect)" } else { "" })?; }
+            Ok(())
+        },
         IpcResult::Ok {
             reply: IpcReply::Snapshot { snapshot },
         } => write_snapshot(out, snapshot),

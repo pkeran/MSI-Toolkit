@@ -722,12 +722,14 @@ pub enum OsdKind {
     CoolerBoost,
     DisplayRefreshRate,
     AutomationApplied,
+    FileAssocRestored,
 }
 str_enum_serde!(OsdKind, "osd kind",
     PerformanceMode => "performanceMode",
     CoolerBoost => "coolerBoost",
     DisplayRefreshRate => "displayRefreshRate",
     AutomationApplied => "automationApplied",
+    FileAssocRestored => "fileAssocRestored",
 );
 
 #[cfg(test)]
